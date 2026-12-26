@@ -1288,7 +1288,7 @@
 
         // Validación visual rápida
         if (!cedula || !contrasena) {
-            errorText.innerHTML = 'Por favor, completa todos los campos.';
+            errorText.textContent = 'Por favor, completa todos los campos.';
             // Pequeña espera para que se note si ya estaba abierto
             setTimeout(() => errorBox.classList.add('visible'), 50);
             return;
@@ -1304,8 +1304,8 @@
             });
             const data = await res.json();
 
-            if (data.autenticado) {
-                // ... (Tu código de guardado en localStorage sigue igual) ...
+            if (data.autenticado && data.access_token) {
+                localStorage.setItem('auth_token', data.access_token);
                 localStorage.setItem('usuario_id', data.datos.id);
                 localStorage.setItem('usuario_cedula', data.datos.cedula);
                 localStorage.setItem('usuario_nombre', data.datos.nombre + ' ' + data.datos.apellido);
@@ -1323,7 +1323,7 @@
                 }
             } else {
                 // 🛑 AQUÍ ESTÁ LA SOLUCIÓN DEL PARPADEO
-                errorText.innerHTML = data.mensaje || 'Credenciales incorrectas.';
+                errorText.textContent = data.mensaje || data.detail || 'Credenciales incorrectas.';
                 
                 // 1. Expandimos la caja suavemente
                 errorBox.classList.add('visible');
@@ -1343,7 +1343,7 @@
             }
         } catch (error) {
             console.error('❌ Error:', error);
-            errorText.innerHTML = 'No se pudo conectar con el servidor.';
+            errorText.textContent = 'No se pudo conectar con el servidor.';
             errorBox.classList.add('visible');
         } finally {
             btn.innerHTML = originalText;

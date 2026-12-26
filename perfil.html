@@ -1395,18 +1395,40 @@ body.dark-mode .swal2-textarea {
  <script>
 
     // =========================================================
-    // 0. ESCUDO GLOBAL ANTI-PÁNICO (INTERCEPTOR DE RED)
+    // 0. ESCUDO GLOBAL ANTI-PÁNICO + AUTENTICACIÓN JWT + ANTI-XSS
     // =========================================================
+    function escapeHTML(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     const fetchOriginal = window.fetch;
-    window.fetch = async function(...args) {
+    window.fetch = async function(input, init = {}) {
         try {
-            return await fetchOriginal(...args);
+            const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+            const token = localStorage.getItem('auth_token');
+            if (token && typeof API_URL !== 'undefined' && urlStr.startsWith(API_URL)) {
+                const headers = new Headers(init.headers || {});
+                if (!headers.has('Authorization')) {
+                    headers.set('Authorization', `Bearer ${token}`);
+                }
+                init = { ...init, headers };
+            }
+            const response = await fetchOriginal(input, init);
+            if (response.status === 401 && typeof API_URL !== 'undefined' && urlStr.startsWith(API_URL)) {
+                localStorage.clear();
+                window.location.href = 'biblioteca.html';
+            }
+            return response;
         } catch (error) {
-            // Interceptamos el fallo de red del navegador y lo traducimos a humano
             if (error.name === 'TypeError' && (error.message.includes('Failed to fetch') || error.message.includes('NetworkError'))) {
                 throw new Error("Problemas de red o conexión. Revisa tu conexión a internet e inténtalo de nuevo.");
             }
-            throw error; // Dejamos pasar otros errores normales de programación
+            throw error;
         }
     };
 
@@ -1500,10 +1522,27 @@ function handleSwipe() {
         // 1. GESTIÓN DE NOTIFICACIONES Y DATOS - MEJORADO
         // =========================================================================
         
-        function verificarAuth() {
-            const cedula = localStorage.getItem('usuario_cedula');
-            if (!cedula) return window.location.href = 'index.html';
-            cargarDatos(cedula);
+        async function verificarAuth() {
+            const token = localStorage.getItem('auth_token');
+            if (!token) return window.location.href = 'biblioteca.html';
+            try {
+                const res = await fetch(`${API_URL}/verificar_sesion`);
+                if (!res.ok) {
+                    localStorage.clear();
+                    return window.location.href = 'biblioteca.html';
+                }
+                const sesion = await res.json();
+                if (!sesion.autenticado || !sesion.datos || !sesion.datos.cedula) {
+                    localStorage.clear();
+                    return window.location.href = 'biblioteca.html';
+                }
+                localStorage.setItem('usuario_cedula', sesion.datos.cedula);
+                localStorage.setItem('usuario_tipo', sesion.datos.tipo);
+                cargarDatos(sesion.datos.cedula);
+            } catch (e) {
+                console.error("Error verificando sesión:", e);
+                alert("No se pudo validar tu sesión con el servidor.");
+            }
         }
 
         async function cargarDatos(cedula) {
@@ -1638,16 +1677,16 @@ async function cargarNotificacionesEstudiante(cedula) {
                 <div style="padding:15px; border-bottom:1px solid #eee; margin-bottom:10px; background:var(--bg-input); border-radius:8px; position:relative;">
                     
                     <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
-                        <strong style="font-size:0.85rem;">${tipo}</strong>
-                        <span style="font-size:0.7rem; padding:2px 6px; border-radius:4px; color:white; background:${estado === 'PENDIENTE' ? 'orange' : (estado === 'APROBADA' ? 'var(--secondary)' : 'var(--error)')}">${estado}</span>
+                        <strong style="font-size:0.85rem;">${escapeHTML(tipo)}</strong>
+                        <span style="font-size:0.7rem; padding:2px 6px; border-radius:4px; color:white; background:${estado === 'PENDIENTE' ? 'orange' : (estado === 'APROBADA' ? 'var(--secondary)' : 'var(--error)')}">${escapeHTML(estado)}</span>
                     </div>
 
                     <p style="font-size:0.9rem; color:var(--text-main); margin:5px 0;">
-                        <strong>Respuesta:</strong> ${msgEstudiante}
+                        <strong>Respuesta:</strong> ${escapeHTML(msgEstudiante)}
                     </p>
                     
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
-                        <small style="color:#888; font-size:0.75rem;">${new Date(sol.Fecha || sol.fecha).toLocaleDateString()}</small>
+                        <small style="color:#888; font-size:0.75rem;">${escapeHTML(new Date(sol.Fecha || sol.fecha).toLocaleDateString())}</small>
                         
                         </div>
                 </div>
@@ -1761,11 +1800,10 @@ async function cargarNotificacionesEstudiante(cedula) {
                     mensajeBase = `Tu solicitud "${solicitud.Tipo.replace(/_/g, ' ')}" está siendo revisada.`;
                 }
                 
-                // Construir el mensaje final CON la respuesta del admin visible
-                let mensajeFinal = mensajeBase;
+                // Construir el mensaje final CON la respuesta del admin visible (escapada contra XSS)
+                let mensajeFinal = escapeHTML(mensajeBase);
                 if (respuestaAdmin) {
-                   // Esto es lo que hace que el texto aparezca en el perfil del alumno
-                     mensajeFinal += `<br><br><strong>💬 Admin dice:</strong> <em>"${respuestaAdmin}"</em>`;
+                     mensajeFinal += `<br><br><strong>💬 Admin dice:</strong> <em>"${escapeHTML(respuestaAdmin)}"</em>`;
                 } else if (solicitud.Estado === 'RECHAZADA') {
                     mensajeFinal += `<br><br><em>(Sin comentarios del admin)</em>`;
                 }
@@ -2105,13 +2143,13 @@ async function cargarNotificacionesEstudiante(cedula) {
                     content = `<video src="${item.url}#t=0.1" class="card-media" title="Video evidencia escolar ID ${item.id}" preload="metadata"></video><div class="video-overlay"><i class="fas fa-play-circle"></i></div>`;
                 } else {
                     // Extraer el nombre real del archivo de la URL
-                    let nombreDoc = decodeURIComponent(item.url.split('/').pop()).replace(/^\d+_/, '');
+                    let nombreDoc = decodeURIComponent(item.url.split('?')[0].split('/').pop()).replace(/^\d+_/, '');
                     let nombreCorto = nombreDoc.length > 25 ? nombreDoc.substring(0, 22) + '...' : nombreDoc;
                     
                     content = `
                         <div style="width:100%;height:100%;background:var(--input-bg);display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--text-main);padding:10px;text-align:center;">
                             <i class="fas fa-file-alt" style="font-size:2.5rem; margin-bottom:8px; color:var(--primary);"></i>
-                            <span style="font-size:0.75rem; font-weight:600; word-break:break-all;" title="${nombreDoc}">${nombreCorto}</span>
+                            <span style="font-size:0.75rem; font-weight:600; word-break:break-all;" title="${escapeHTML(nombreDoc)}">${escapeHTML(nombreCorto)}</span>
                         </div>
                     `;
                 }
@@ -2277,10 +2315,11 @@ async function cargarNotificacionesEstudiante(cedula) {
                 // Aquí usamos item.url consistentemente
                 const urlActual = item.url;
                 
-                const esPDF = urlActual.match(/\.(pdf)$/i);
-                const esOffice = urlActual.match(/\.(doc|docx|xls|xlsx|ppt|pptx)$/i);
-                const esVideo = urlActual.match(/\.(mp4|avi|mov|webm|mkv)$/i);
-                const esImagen = urlActual.match(/\.(jpg|jpeg|png|gif|webp|avif)$/i);
+                const urlSinQuery = urlActual.split('?')[0];
+                const esPDF = urlSinQuery.match(/\.(pdf)$/i);
+                const esOffice = urlSinQuery.match(/\.(doc|docx|xls|xlsx|ppt|pptx)$/i);
+                const esVideo = urlSinQuery.match(/\.(mp4|avi|mov|webm|mkv)$/i);
+                const esImagen = urlSinQuery.match(/\.(jpg|jpeg|png|gif|webp|avif)$/i);
 
                 // Escudo de clics SOLO para el recuadro blanco de los documentos
                 const escudos = `onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()"`;
@@ -2315,11 +2354,11 @@ async function cargarNotificacionesEstudiante(cedula) {
                             <iframe src="${visorMS}" allowfullscreen style="width:100%; height:100%; border:none;"></iframe>
                         </div>`;
                 } else {
-                    let nombreDoc = decodeURIComponent(urlActual.split('/').pop()).replace(/^\d+_/, '');
+                    let nombreDoc = decodeURIComponent(urlActual.split('?')[0].split('/').pop()).replace(/^\d+_/, '');
                     wrap.innerHTML = `
                         <div class="visor-doc-wrapper es-documento" ${escudos} style="color:white; text-align:center; padding: 20px;">
                             <i class="fas fa-file-archive" style="font-size:5rem; margin-bottom:15px; color:var(--primary-light);"></i>
-                            <h3 style="margin-bottom:10px; word-break: break-all; max-width: 80vw;">${nombreDoc}</h3>
+                            <h3 style="margin-bottom:10px; word-break: break-all; max-width: 80vw;">${escapeHTML(nombreDoc)}</h3>
                             <p style="color:#ccc; font-size:0.9rem;">Archivo no visualizable. Haz clic en <b>Descargar</b>.</p>
                         </div>`;
                 }
@@ -2508,13 +2547,13 @@ async function cargarNotificacionesEstudiante(cedula) {
             return `
                 <div style="padding:15px; border-bottom:1px solid #eee; margin-bottom:10px; background:var(--bg-input); border-radius:8px;">
                     <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
-                        <strong style="font-size:0.85rem;">${sol.Tipo.replace(/_/g, ' ')}</strong>
-                        <span style="font-size:0.7rem; color:${estado === 'PENDIENTE' ? 'orange' : (estado === 'APROBADA' ? 'green' : 'red')}">${estado}</span>
+                        <strong style="font-size:0.85rem;">${escapeHTML((sol.Tipo || sol.tipo || 'Solicitud').replace(/_/g, ' '))}</strong>
+                        <span style="font-size:0.7rem; color:${estado === 'PENDIENTE' ? 'orange' : (estado === 'APROBADA' ? 'green' : 'red')}">${escapeHTML(estado)}</span>
                     </div>
                     <p style="font-size:0.9rem; color:var(--text-main); margin:5px 0;">
-                        <strong>Respuesta del Admin:</strong> ${msgEstudiante}
+                        <strong>Respuesta del Admin:</strong> ${escapeHTML(msgEstudiante)}
                     </p>
-                    <small style="color:#888; font-size:0.75rem;">${new Date(sol.Fecha || sol.fecha).toLocaleDateString()}</small>
+                    <small style="color:#888; font-size:0.75rem;">${escapeHTML(new Date(sol.Fecha || sol.fecha).toLocaleDateString())}</small>
                 </div>
             `;
         }).join('');

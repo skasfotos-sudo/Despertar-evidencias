@@ -2071,19 +2071,41 @@ body.dark-mode .swal2-textarea {
 
     <script>
 
-        // =========================================================
-    // 0. ESCUDO GLOBAL ANTI-PÁNICO (INTERCEPTOR DE RED)
     // =========================================================
+    // 0. ESCUDO GLOBAL ANTI-PÁNICO + AUTENTICACIÓN JWT + ANTI-XSS
+    // =========================================================
+    function escapeHTML(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     const fetchOriginal = window.fetch;
-    window.fetch = async function(...args) {
+    window.fetch = async function(input, init = {}) {
         try {
-            return await fetchOriginal(...args);
+            const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+            const token = localStorage.getItem('auth_token');
+            if (token && typeof API_URL !== 'undefined' && urlStr.startsWith(API_URL)) {
+                const headers = new Headers(init.headers || {});
+                if (!headers.has('Authorization')) {
+                    headers.set('Authorization', `Bearer ${token}`);
+                }
+                init = { ...init, headers };
+            }
+            const response = await fetchOriginal(input, init);
+            if (response.status === 401 && typeof API_URL !== 'undefined' && urlStr.startsWith(API_URL)) {
+                localStorage.clear();
+                window.location.href = 'biblioteca.html';
+            }
+            return response;
         } catch (error) {
-            // Interceptamos el fallo de red del navegador y lo traducimos a humano
             if (error.name === 'TypeError' && (error.message.includes('Failed to fetch') || error.message.includes('NetworkError'))) {
                 throw new Error("Problemas de red o conexión. Revisa tu conexión a internet e inténtalo de nuevo.");
             }
-            throw error; // Dejamos pasar otros errores normales de programación
+            throw error;
         }
     };
 
@@ -2198,8 +2220,40 @@ body.dark-mode .swal2-textarea {
     let usuarioSeleccionadoPassword = null;
     let intervaloActualizaciones = null;
 
-    // Inicializar al cargar
-    document.addEventListener('DOMContentLoaded', function() {
+    // Inicializar al cargar (VERIFICACIÓN REAL DE SESIÓN ADMIN EN SERVIDOR)
+    document.addEventListener('DOMContentLoaded', async function() {
+    const authToken = localStorage.getItem('auth_token');
+    if (!authToken) {
+        localStorage.clear();
+        window.location.href = 'biblioteca.html';
+        return;
+    }
+
+    try {
+        const resSesion = await fetch(`${API_URL}/verificar_sesion`);
+        if (!resSesion.ok) {
+            localStorage.clear();
+            window.location.href = 'biblioteca.html';
+            return;
+        }
+        const sesion = await resSesion.json();
+        if (!sesion.autenticado || !sesion.datos || Number(sesion.datos.tipo) !== 0) {
+            alert("⛔ ACCESO DENEGADO: Área exclusiva para administradores.");
+            localStorage.clear();
+            window.location.href = 'biblioteca.html';
+            return;
+        }
+        localStorage.setItem('usuario_cedula', sesion.datos.cedula);
+        localStorage.setItem('usuario_tipo', '0');
+        localStorage.setItem('usuario_nombre', `${sesion.datos.nombre} ${sesion.datos.apellido}`.trim());
+        console.log("✅ Bienvenido Admin. Sesión verificada por el servidor.");
+    } catch (e) {
+        console.error("Error verificando sesión admin:", e);
+        alert("No se pudo validar tu sesión con el servidor.");
+        window.location.href = 'biblioteca.html';
+        return;
+    }
+
     // 1. Verificar Admin
     const mobileActionsBtn = document.querySelector('.mobile-actions-btn');
     const mobileActionsMenu = document.querySelector('.mobile-actions-menu');
@@ -2300,15 +2354,10 @@ body.dark-mode .swal2-textarea {
     });
 });
 
-    const tipoUsuario = localStorage.getItem('usuario_tipo');
-    
-    // Si NO hay usuario, O si el usuario NO es 0 (Admin) -> ¡FUERA!
-    // Usamos '!=' para que funcione con 0 (número) y "0" (texto)
-    if (tipoUsuario === null || tipoUsuario == undefined || tipoUsuario != 0) {
-        alert("⛔ ACCESO DENEGADO: Área exclusiva para administradores.");
-        window.location.href = 'biblioteca.html'; // Lo mandamos al login
-    } else {
-        console.log("✅ Bienvenido Admin. Acceso autorizado.");
+    // Verificación previa rápida antes de esperar DOMContentLoaded
+    if (!localStorage.getItem('auth_token') || localStorage.getItem('usuario_tipo') != 0) {
+        localStorage.clear();
+        window.location.href = 'biblioteca.html';
     }
 
     function iniciarActualizacionesAutomaticas() {
@@ -2546,8 +2595,8 @@ body.dark-mode .swal2-textarea {
                     <div class="noti-item unread" onclick="navTo('solicitudes')">
                         <i class="fas fa-bell" style="color:var(--warning);"></i>
                         <div style="flex:1;">
-                            <div style="font-weight:600; font-size:0.9rem;">${tipo}</div>
-                            <div style="font-size:0.75rem; color:#666;">De: ${nombre}</div>
+                            <div style="font-weight:600; font-size:0.9rem;">${escapeHTML(tipo)}</div>
+                            <div style="font-size:0.75rem; color:#666;">De: ${escapeHTML(nombre)}</div>
                         </div>
                     </div>
                 `;
@@ -2702,7 +2751,7 @@ body.dark-mode .swal2-textarea {
             <i class="fas fa-${tipo === 'success' ? 'check-circle' : 
                                tipo === 'error' ? 'exclamation-circle' : 
                                tipo === 'warning' ? 'exclamation-triangle' : 'info-circle'}"></i>
-            ${mensaje}
+            ${escapeHTML(mensaje)}
         `;
         
         document.body.appendChild(toast);
@@ -2802,40 +2851,43 @@ body.dark-mode .swal2-textarea {
             const estadoTexto = esActivo ? 'Activo' : 'Inactivo';
             const claseEstado = esActivo ? 'badge-resolved' : 'badge-rejected';
 
+            const cedSafe = escapeHTML(u.cedula);
+            const nomSafe = escapeHTML(`${u.nombre} ${u.apellido}`);
+            const fotoSafe = escapeHTML(u.foto || 'Img/Logo_pestaña.webp');
             return `
-                <tr id="user-row-${u.cedula}" style="transition: background 0.2s;">
+                <tr id="user-row-${cedSafe}" style="transition: background 0.2s;">
                     <td data-label="Usuario" style="padding: 16px 25px;">
                         <div style="display:flex; align-items:center; gap:15px;">
-                            <img src="${u.foto || 'Img/Logo_pestaña.webp'}" style="width:45px; height:45px; border-radius:50%; object-fit:cover; border: 2px solid var(--border-color); box-shadow: 0 2px 6px rgba(0,0,0,0.05);">
+                            <img src="${fotoSafe}" style="width:45px; height:45px; border-radius:50%; object-fit:cover; border: 2px solid var(--border-color); box-shadow: 0 2px 6px rgba(0,0,0,0.05);">
                             <div>
-                                <strong style="font-size: 1.05rem; color: var(--text-main);">${u.nombre} ${u.apellido}</strong><br>
-                                <small style="color:var(--text-sec); font-family: monospace; background: var(--bg-input); padding: 3px 6px; border-radius: 4px;">${u.contrasena || '***'}</small>
+                                <strong style="font-size: 1.05rem; color: var(--text-main);">${nomSafe}</strong><br>
+                                <small style="color:var(--text-sec); font-family: monospace; background: var(--bg-input); padding: 3px 6px; border-radius: 4px;">${escapeHTML(u.contrasena || '***')}</small>
                             </div>
                         </div>
                     </td>
                     <td data-label="Cédula" style="padding: 16px 25px; font-weight: 500; color: var(--text-sec); font-size: 0.95rem;">
-                        ${u.cedula}
+                        ${cedSafe}
                     </td>
                     <td data-label="Rol" style="padding: 16px 25px;">
                         <span class="solicitud-tipo ${claseRol}" style="padding: 6px 12px;">${rol}</span>
                     </td>
                     <td data-label="Estado" style="padding: 16px 25px;">
-                        <span id="user-status-${u.cedula}" class="request-badge ${claseEstado}" style="padding: 6px 12px; font-size: 0.75rem;">${estadoTexto}</span>
+                        <span id="user-status-${cedSafe}" class="request-badge ${claseEstado}" style="padding: 6px 12px; font-size: 0.75rem;">${estadoTexto}</span>
                     </td>
                     <td data-label="Acciones" style="padding: 16px 25px;">
                         <div style="display:flex; gap:8px; width:100%; justify-content:flex-end; flex-wrap: wrap;">
-                            <button class="action-btn btn-view" onclick="verUsuario('${u.cedula}')" title="Ver Detalles" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-eye"></i></button>
+                            <button class="action-btn btn-view" onclick="verUsuario('${cedSafe}')" title="Ver Detalles" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-eye"></i></button>
                             
                             <!-- NUEVO BOTÓN: EDITAR USUARIO -->
-                            <button class="action-btn" onclick="abrirModalEditar('${u.cedula}')" title="Editar Datos" style="background: rgba(106, 13, 173, 0.15); color: var(--primary); width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-pencil-alt"></i></button>
+                            <button class="action-btn" onclick="abrirModalEditar('${cedSafe}')" title="Editar Datos" style="background: rgba(106, 13, 173, 0.15); color: var(--primary); width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-pencil-alt"></i></button>
 
-                            <button class="action-btn" onclick="irACambiarClave('${u.cedula}')" title="Cambiar Contraseña" style="background: rgba(249, 168, 37, 0.15); color: #f9a825; width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-key"></i></button>
+                            <button class="action-btn" onclick="irACambiarClave('${cedSafe}')" title="Cambiar Contraseña" style="background: rgba(249, 168, 37, 0.15); color: #f9a825; width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-key"></i></button>
                             
-                            <button class="action-btn btn-edit" onclick="irAGaleria('${u.cedula}')" title="Ver Galería" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-images"></i></button>
+                            <button class="action-btn btn-edit" onclick="irAGaleria('${cedSafe}')" title="Ver Galería" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-images"></i></button>
                             
                             ${esActivo ? 
-                                `<button class="action-btn btn-deactivate" onclick="cambiarEstadoUsuario('${u.cedula}', 0)" title="Desactivar" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-user-slash"></i></button>` : 
-                                `<button class="action-btn btn-activate" onclick="cambiarEstadoUsuario('${u.cedula}', 1)" title="Activar" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-user-check"></i></button>`
+                                `<button class="action-btn btn-deactivate" onclick="cambiarEstadoUsuario('${cedSafe}', 0)" title="Desactivar" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-user-slash"></i></button>` : 
+                                `<button class="action-btn btn-activate" onclick="cambiarEstadoUsuario('${cedSafe}', 1)" title="Activar" style="width: 36px; height: 36px; font-size: 1rem;"><i class="fas fa-user-check"></i></button>`
                             }
                         </div>
                     </td>
@@ -2943,11 +2995,11 @@ body.dark-mode .swal2-textarea {
             title: `${usuario.nombre} ${usuario.apellido}`,
             html: `
                 <div style="text-align:left;">
-                    <p><strong>Cédula:</strong> ${usuario.cedula}</p>
+                    <p><strong>Cédula:</strong> ${escapeHTML(usuario.cedula)}</p>
                     <p><strong>Rol:</strong> ${parseInt(usuario.tipo) === 0 ? 'Administrador' : 'Estudiante'}</p>
                     <p><strong>Estado:</strong> ${parseInt(usuario.activo) === 1 ? 'Activo' : 'Inactivo'}</p>
-                    <p><strong>Contraseña:</strong> ${usuario.contrasena || 'No disponible'}</p>
-                    ${usuario.foto ? `<p><strong>Foto:</strong> <br><img src="${usuario.foto}" style="max-width:200px; margin-top:10px; border-radius:8px;"></p>` : ''}
+                    <p><strong>Contraseña:</strong> ${escapeHTML(usuario.contrasena || 'No disponible')}</p>
+                    ${usuario.foto ? `<p><strong>Foto:</strong> <br><img src="${escapeHTML(usuario.foto)}" style="max-width:200px; margin-top:10px; border-radius:8px;"></p>` : ''}
                 </div>
             `,
             icon: 'info',
@@ -3224,34 +3276,42 @@ body.dark-mode .swal2-textarea {
         
         const usuario = usuarios.find(u => u.cedula === _ci);
         const nombreUsuario = usuario ? `${usuario.nombre} ${usuario.apellido}` : _ci || 'Usuario';
+        const tipoSafe = escapeHTML(_tipo.replace(/_/g, ' '));
+        const nombreSafe = escapeHTML(nombreUsuario);
+        const detalleSafe = escapeHTML(_detalle);
+        const emailSafe = escapeHTML(_email || '');
+        const resueltoSafe = escapeHTML(_resueltoPor);
+        const respuestaSafe = escapeHTML(_respuesta ? _respuesta.substring(0, 40) + '...' : 'Revisada');
+        const urlSafe = escapeHTML(_url || '');
+        const tipoArgSafe = escapeHTML(_tipo);
         
         return `
             <div class="request-card" style="transition:0.3s; border-left:4px solid ${esPendiente ? 'var(--warning)' : 'var(--border-color)'};">
                 <div class="request-header">
                     <div style="flex:1; min-width:250px;">
                         <h4 style="color:var(--text-main); margin-bottom:8px; font-size:1.1rem; display:flex; align-items:center; gap:10px;">
-                            ${_tipo.replace(/_/g, ' ')}
+                            ${tipoSafe}
                             <span class="request-badge ${badgeClass}">${badgeText}</span>
                         </h4>
                         <p style="color:var(--text-sec); font-size:0.95rem; margin-bottom:10px;">
-                            <strong>De:</strong> ${nombreUsuario} <br>
-                            <strong>Mensaje:</strong> ${_detalle}
+                            <strong>De:</strong> ${nombreSafe} <br>
+                            <strong>Mensaje:</strong> ${detalleSafe}
                         </p>
                         <div style="display:flex; align-items:center; gap:15px; flex-wrap:wrap; color:var(--text-muted); font-size:0.8rem;">
-                            <span><i class="far fa-clock"></i> ${formatearFecha(_fecha)}</span>
-                            ${_email ? `<span><i class="far fa-envelope"></i> ${_email}</span>` : ''}
+                            <span><i class="far fa-clock"></i> ${escapeHTML(formatearFecha(_fecha))}</span>
+                            ${_email ? `<span><i class="far fa-envelope"></i> ${emailSafe}</span>` : ''}
                         </div>
                     </div>
                     
                     <div style="display:flex; flex-direction:column; align-items:flex-end; gap:10px; min-width:180px;">
                         ${esPendiente ? `
-                            <button class="btn-primary" onclick="procesarSolicitudDesdeCard('${_tipo}',${_id})" style="background:var(--primary); padding:10px 20px; width:100%;">
+                            <button class="btn-primary" onclick="procesarSolicitudDesdeCard('${tipoArgSafe}',${Number(_id)})" style="background:var(--primary); padding:10px 20px; width:100%;">
                                 <i class="fas fa-reply"></i> Responder
                             </button>
                         ` : `
                             <div style="font-size:0.85rem; text-align:right; color:var(--text-main); background:var(--bg-input); padding:10px; border-radius:8px; width:100%;">
-                                <strong style="color:var(--primary);">Admin ${_resueltoPor}:</strong><br>
-                                <span style="font-style:italic; color:var(--text-sec);">"${_respuesta ? _respuesta.substring(0,40) + '...' : 'Revisada'}"</span>
+                                <strong style="color:var(--primary);">Admin ${resueltoSafe}:</strong><br>
+                                <span style="font-style:italic; color:var(--text-sec);">"${respuestaSafe}"</span>
                             </div>
                         `}
                     </div>
@@ -3259,8 +3319,8 @@ body.dark-mode .swal2-textarea {
                 ${_url ? `
                     <div style="margin-top:15px; border-top:1px solid var(--border-color); padding-top:15px;">
                         <p style="color:var(--text-sec); font-size:0.9rem; margin-bottom:10px;"><strong>Evidencia en cuestión:</strong></p>
-                        <div style="display:inline-block; position:relative; cursor:pointer;" onclick="abrirPrevisualizacion('${_url}')">
-                            <img src="${_url}" class="request-preview" style="border-radius:10px; max-width:180px; box-shadow:var(--shadow-card); transition:0.3s;" onmouseover="this.style.transform='scale(1.05)'" onmouseout="this.style.transform='none'">
+                        <div style="display:inline-block; position:relative; cursor:pointer;" onclick="abrirPrevisualizacion('${urlSafe}')">
+                            <img src="${urlSafe}" class="request-preview" style="border-radius:10px; max-width:180px; box-shadow:var(--shadow-card); transition:0.3s;" onmouseover="this.style.transform='scale(1.05)'" onmouseout="this.style.transform='none'">
                             <div style="position:absolute; inset:0; background:rgba(0,0,0,0.4); border-radius:10px; display:flex; align-items:center; justify-content:center; opacity:0; transition:0.3s;" onmouseover="this.style.opacity='1'" onmouseout="this.style.opacity='0'">
                                 <i class="fas fa-search-plus" style="color:white; font-size:2rem;"></i>
                             </div>
@@ -3530,12 +3590,12 @@ function procesarSolicitudDesdeCard(tipoRaw, solicitudId) {
         htmlPrevisualizacion = '<p style="color:#888; font-style:italic;">(No se encontró archivo adjunto o no aplica)</p>';
     }
 
-    // 5. Construcción del HTML del Modal
+    // 5. Construcción del HTML del Modal (escapado contra XSS)
     let html = `
         <div class="info-bloque" style="background:var(--bg-input); padding:15px; border-radius:8px; margin-bottom:15px; text-align:left;">
-            <p><strong>Usuario:</strong> ${nombreUsuario}</p>
-            <p><strong>Solicitud:</strong> ${tipoLimpio}</p>
-            <p><strong>Mensaje:</strong> "${detalle}"</p>
+            <p><strong>Usuario:</strong> ${escapeHTML(nombreUsuario)}</p>
+            <p><strong>Solicitud:</strong> ${escapeHTML(tipoLimpio)}</p>
+            <p><strong>Mensaje:</strong> "${escapeHTML(detalle)}"</p>
         </div>
     `;
 
@@ -3585,7 +3645,7 @@ function procesarSolicitudDesdeCard(tipoRaw, solicitudId) {
         html += `
             <div style="background:var(--primary-soft); padding:10px; border-radius:8px; margin-bottom:15px; border-left:4px solid var(--info);">
                 <p style="font-size:0.9rem;"><strong><i class="fas fa-envelope"></i> Acción Automática:</strong> Se enviará un correo con la clave.</p>
-                <p style="font-size:0.85rem;">Email destino: <strong>${solicitud.Email || solicitud.email || 'No registrado'}</strong></p>
+                <p style="font-size:0.85rem;">Email destino: <strong>${escapeHTML(solicitud.Email || solicitud.email || 'No registrado')}</strong></p>
             </div>
             <div class="form-group">
                 <label style="font-weight:bold;">Escribe la Contraseña:</label>
@@ -3832,16 +3892,17 @@ async function limpiarSolicitudesAntiguas() {
             const idEvidencia = evidencia.id || evidencia.ID;
             
 
-            // Detectar tipo de archivo
-            const esVideo = urlArchivo.match(/\.(mp4|avi|mov|webm|mkv)$/i);
-            const esImagen = urlArchivo.match(/\.(jpg|jpeg|png|gif|webp|avif)$/i);
+            // Detectar tipo de archivo (ignorando query string de URLs prefirmadas)
+            const urlSinQuery = urlArchivo.split('?')[0];
+            const esVideo = urlSinQuery.match(/\.(mp4|avi|mov|webm|mkv)$/i);
+            const esImagen = urlSinQuery.match(/\.(jpg|jpeg|png|gif|webp|avif)$/i);
             const esReferencia = (evidencia.Tipo_Archivo || evidencia.tipo_archivo) === 'referencia';
             
             let contenido = '';
             
             if (esImagen || esReferencia) {
                 // Si la imagen falla (404), pone el logo del colegio
-                contenido = `<img src="${urlArchivo}" class="card-media" loading="lazy" onerror="this.src='Img/Logo_pestaña.webp'">`;
+                contenido = `<img src="${escapeHTML(urlArchivo)}" class="card-media" loading="lazy" onerror="this.src='Img/Logo_pestaña.webp'">`;
                 
                 // Etiqueta visual exclusiva para el administrador
                 if (esReferencia) {
@@ -3851,19 +3912,19 @@ async function limpiarSolicitudesAntiguas() {
                 // Video con overlay de play
                 contenido = `
                     <div style="position:relative; width:100%; height:100%; background:#000;">
-                        <video src="${urlArchivo}#t=0.1" class="card-media" preload="metadata" style="object-fit:cover;"></video>
+                        <video src="${escapeHTML(urlArchivo)}#t=0.1" class="card-media" preload="metadata" style="object-fit:cover;"></video>
                         <div class="video-overlay"><i class="fas fa-play-circle"></i></div>
                     </div>
                 `;
             } else {
                 // Extraer el nombre real del archivo de la URL
-                let nombreDoc = decodeURIComponent(urlArchivo.split('/').pop()).replace(/^\d+_/, '');
+                let nombreDoc = decodeURIComponent(urlSinQuery.split('/').pop()).replace(/^\d+_/, '');
                 let nombreCorto = nombreDoc.length > 25 ? nombreDoc.substring(0, 22) + '...' : nombreDoc;
 
                 contenido = `
                     <div style="width:100%;height:100%;background:var(--input-bg);display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--text-main);padding:10px;text-align:center;">
                         <i class="fas fa-file-alt" style="font-size:2.8rem; margin-bottom:10px; color:var(--primary);"></i>
-                        <span style="font-size:0.75rem; font-weight:600; line-height:1.2; word-break:break-all;" title="${nombreDoc}">${nombreCorto}</span>
+                        <span style="font-size:0.75rem; font-weight:600; line-height:1.2; word-break:break-all;" title="${escapeHTML(nombreDoc)}">${escapeHTML(nombreCorto)}</span>
                     </div>
                 `;
             }
@@ -4059,10 +4120,11 @@ function actualizarVisor() {
         panelBotones.innerHTML = '';
     }
     
-    const esVideo = url.match(/\.(mp4|avi|mov|webm|mkv)$/i);
-    const esImagen = url.match(/\.(jpg|jpeg|png|gif|webp|avif)$/i);
-    const esPDF = url.match(/\.(pdf)$/i);
-    const esOffice = url.match(/\.(doc|docx|xls|xlsx|ppt|pptx)$/i);
+    const urlSinQueryVisor = (url || '').split('?')[0];
+    const esVideo = urlSinQueryVisor.match(/\.(mp4|avi|mov|webm|mkv)$/i);
+    const esImagen = urlSinQueryVisor.match(/\.(jpg|jpeg|png|gif|webp|avif)$/i);
+    const esPDF = urlSinQueryVisor.match(/\.(pdf)$/i);
+    const esOffice = urlSinQueryVisor.match(/\.(doc|docx|xls|xlsx|ppt|pptx)$/i);
     
     contenido.innerHTML = ''; 
     contenido.style.opacity = '0';
@@ -4098,11 +4160,11 @@ function actualizarVisor() {
                     <iframe src="${visorMS}" allowfullscreen style="width:100%; height:100%; border:none;"></iframe>
                 </div>`;
         } else {
-            let nombreDoc = decodeURIComponent(url.split('/').pop()).replace(/^\d+_/, '');
+            let nombreDoc = decodeURIComponent(urlSinQueryVisor.split('/').pop()).replace(/^\d+_/, '');
             contenido.innerHTML = `
                 <div class="visor-doc-wrapper es-documento" ${escudos} style="color:white; text-align:center; padding: 20px;">
                     <i class="fas fa-file-archive" style="font-size:5rem; margin-bottom:15px; color:var(--primary-light);"></i>
-                    <h3 style="margin-bottom:10px; word-break: break-all; max-width: 80vw;">${nombreDoc}</h3>
+                    <h3 style="margin-bottom:10px; word-break: break-all; max-width: 80vw;">${escapeHTML(nombreDoc)}</h3>
                     <p style="color:#ccc; font-size:0.9rem;">Archivo no visualizable. Haz clic en <b>Descargar</b>.</p>
                 </div>`;
         }
@@ -4265,10 +4327,10 @@ async function fijarFotoPerfil(cedula, urlFoto) {
             
             return `
             <tr>
-                <td data-label="Fecha" style="font-size:0.85rem; white-space:nowrap;">${formatearFecha(log.fecha)}</td>
-                <td data-label="Acción"><strong style="color:${obtenerColorAccion(log.accion)}">${log.accion}</strong></td>
-                <td data-label="Detalle" style="font-size:0.9rem; white-space: normal; word-break: break-word; line-height: 1.5; min-width: 300px;">${log.detalle}</td>
-                <td data-label="Usuario"><span class="badge-user">${log.usuario}</span></td>
+                <td data-label="Fecha" style="font-size:0.85rem; white-space:nowrap;">${escapeHTML(formatearFecha(fechaRaw))}</td>
+                <td data-label="Acción"><strong style="color:${obtenerColorAccion(accion)}">${escapeHTML(accion)}</strong></td>
+                <td data-label="Detalle" style="font-size:0.9rem; white-space: normal; word-break: break-word; line-height: 1.5; min-width: 300px;">${escapeHTML(detalle)}</td>
+                <td data-label="Usuario"><span class="badge-user">${escapeHTML(usuario)}</span></td>
             </tr>
         `;
     }).join('');
@@ -4480,7 +4542,8 @@ async function fijarFotoPerfil(cedula, urlFoto) {
             
             // Actualización visual: Mostramos qué archivo se está analizando con un spinner
             let porcentajeInicial = Math.round((i / total) * 100);
-            texto.innerHTML = `Analizando <b>${i + 1} de ${total}</b>: ${archivo.name} <i class="fas fa-spinner fa-spin" style="margin-left:8px;"></i>`;
+            const nombreArchSafe = escapeHTML(archivo.name);
+            texto.innerHTML = `Analizando <b>${i + 1} de ${total}</b>: ${nombreArchSafe} <i class="fas fa-spinner fa-spin" style="margin-left:8px;"></i>`;
             porcentajeTexto.textContent = `${porcentajeInicial}%`;
             // Garantizamos un mínimo del 10% para que se vea la animación
             barra.style.width = `${Math.max(10, porcentajeInicial)}%`;
@@ -4496,18 +4559,18 @@ async function fijarFotoPerfil(cedula, urlFoto) {
                 
                 if (resultado && resultado.status) {
                     if (resultado.status === 'exito') {
-                        log.innerHTML += `<div style="color:var(--secondary); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>✅ ${archivo.name}:</strong><br>${resultado.mensaje}</div>`;
+                        log.innerHTML += `<div style="color:var(--secondary); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>✅ ${nombreArchSafe}:</strong><br>${escapeHTML(resultado.mensaje)}</div>`;
                     } else if (resultado.status === 'alerta') {
-                        log.innerHTML += `<div style="color:var(--warning); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>⚠️ ${archivo.name}:</strong> ${resultado.mensaje}</div>`;
+                        log.innerHTML += `<div style="color:var(--warning); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>⚠️ ${nombreArchSafe}:</strong> ${escapeHTML(resultado.mensaje)}</div>`;
                     }
                 } else {
-                    log.innerHTML += `<div style="color:var(--secondary); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>✅ ${archivo.name}:</strong> Subido correctamente.</div>`;
+                    log.innerHTML += `<div style="color:var(--secondary); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>✅ ${nombreArchSafe}:</strong> Subido correctamente.</div>`;
                 }
 
             } catch (error) {
                 let mensajeError = error.message;
                 if (mensajeError.includes('Failed to fetch')) mensajeError = "Error de conexión o video muy pesado.";
-                log.innerHTML += `<div style="color:var(--error); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>❌ ${archivo.name}:</strong> ${mensajeError}</div>`;
+                log.innerHTML += `<div style="color:var(--error); margin-top:5px; padding:5px; border-bottom:1px solid var(--border-color);"><strong>❌ ${nombreArchSafe}:</strong> ${escapeHTML(mensajeError)}</div>`;
             }
             
             log.scrollTop = log.scrollHeight;
@@ -5506,7 +5569,7 @@ async function cargarBandejaPendientes() {
         pendientes.forEach((item, index) => {
             const url = item.Url_Archivo || item.url_archivo || '';
             const id = item.id || item.ID;
-            const esVideo = url.match(/\.(mp4|avi|mov|webm|mkv)$/i);
+            const esVideo = url.split('?')[0].match(/\.(mp4|avi|mov|webm|mkv)$/i);
             
             // Usamos abrirVisorPendientes(index) en lugar de abrirPrevisualizacion
             const mediaHtml = esVideo 
