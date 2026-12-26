@@ -1158,31 +1158,6 @@ footer {
         .bn-item.active i { transform: translateY(-2px) scale(1.15); }
     }
 </style>
-
-<nav class="bottom-nav-mobile" id="bottomNavSkasnu">
-    <!-- Botón Volver al Inicio (Página Principal) -->
-    <a href="index.html" class="bn-item">
-        <i class="fas fa-home"></i><span>Inicio</span>
-    </a>
-    
-    <!-- Secciones del SKASNU -->
-    <a href="#edicion" class="bn-item active" onclick="activeNavSKASNU(this)">
-        <i class="fas fa-university"></i><span data-i18n="nav-about">El Modelo</span>
-    </a>
-    <a href="#comites" class="bn-item" onclick="activeNavSKASNU(this)">
-        <i class="fas fa-users"></i><span data-i18n="nav-committees">Comités</span>
-    </a>
-    <a href="#distintos" class="bn-item" onclick="activeNavSKASNU(this)">
-        <i class="fas fa-medal"></i><span data-i18n="nav-distinctions">Virtudes</span>
-    </a>
-    <a href="#campus" class="bn-item" onclick="activeNavSKASNU(this)">
-        <i class="far fa-calendar-alt"></i><span data-i18n="nav-schedule">Cronograma</span>
-    </a>
-    <a href="#inscripcion" class="bn-item" onclick="activeNavSKASNU(this)">
-        <i class="fas fa-pen-fancy"></i><span data-i18n="nav-enrollment">Inscripción</span>
-    </a>
-</nav>
-
 <script>
     // Función para cambiar el estado activo del menú y centrar el botón clickeado
     function activeNavSKASNU(elemento) {
@@ -1202,7 +1177,6 @@ footer {
         }
     }
 
-    // Ya no inicializamos eventos de hamburguesa porque lo borramos
     document.addEventListener('DOMContentLoaded', () => {
         // Desplazamiento suave para los enlaces del menú inferior
         document.querySelectorAll('.bn-item[href^="#"]').forEach(a => {
@@ -1229,6 +1203,30 @@ footer {
 </head>
 
 <body class="skasnu-page">
+
+<nav class="bottom-nav-mobile" id="bottomNavSkasnu">
+    <!-- Botón Volver al Inicio (Página Principal) -->
+    <a href="index.html" class="bn-item">
+        <i class="fas fa-home"></i><span>Inicio</span>
+    </a>
+    
+    <!-- Secciones del SKASNU -->
+    <a href="#edicion" class="bn-item active" onclick="activeNavSKASNU(this)">
+        <i class="fas fa-university"></i><span data-i18n="nav-about">El Modelo</span>
+    </a>
+    <a href="#comites" class="bn-item" onclick="activeNavSKASNU(this)">
+        <i class="fas fa-users"></i><span data-i18n="nav-committees">Comités</span>
+    </a>
+    <a href="#distintos" class="bn-item" onclick="activeNavSKASNU(this)">
+        <i class="fas fa-medal"></i><span data-i18n="nav-distinctions">Virtudes</span>
+    </a>
+    <a href="#campus" class="bn-item" onclick="activeNavSKASNU(this)">
+        <i class="far fa-calendar-alt"></i><span data-i18n="nav-schedule">Cronograma</span>
+    </a>
+    <a href="#inscripcion" class="bn-item" onclick="activeNavSKASNU(this)">
+        <i class="fas fa-pen-fancy"></i><span data-i18n="nav-enrollment">Inscripción</span>
+    </a>
+</nav>
 
 <!-- ================= HEADER ================= -->
 <header class="main-header">
@@ -1526,7 +1524,7 @@ footer {
                     <button type="submit" class="btn-hero" style="flex: 1; justify-content: center;" data-i18n="form-submit">
                         <i class="fas fa-paper-plane"></i> Enviar Solicitud Institucional
                     </button>
-                    <a href="https://wa.me/593994769262?text=Hola,%20tengo%20una%20duda%20sobre%20la%20inscripción%20a%20SKASNU%202027" target="_blank" class="btn-hero btn-hero-outline" style="flex: 1; justify-content: center; background: #25D366; color: white; border-color: #25D366; box-shadow: 0 8px 24px rgba(37, 211, 102, 0.35);" data-i18n="btn-wsp">
+                    <a href="https://wa.me/593994769262?text=Hola,%20tengo%20una%20duda%20sobre%20la%20inscripción%20a%20SKASNU%202027" target="_blank" rel="noopener noreferrer" class="btn-hero btn-hero-outline" style="flex: 1; justify-content: center; background: #25D366; color: white; border-color: #25D366; box-shadow: 0 8px 24px rgba(37, 211, 102, 0.35);" data-i18n="btn-wsp">
                         <i class="fab fa-whatsapp" style="font-size: 1.2rem;"></i> Escribir por WhatsApp
                     </a>
                 </div>
@@ -1663,7 +1661,7 @@ footer {
                 <h3><i class="fas fa-check-circle"></i> ¡Postulación inicial recibida!</h3>
                 <p>Para completar tu postulación a presidencia, requerimos que llenes el siguiente formulario complementario con detalles técnicos.</p>
                 <!-- BOTÓN HACIA GOOGLE FORMS -->
-                <a href="https://forms.gle/TU_ENLACE_DE_GOOGLE_FORMS_AQUI" target="_blank" class="btn-hero" style="background: var(--secondary); margin-top: 10px;">
+                <a href="https://forms.gle/TU_ENLACE_DE_GOOGLE_FORMS_AQUI" target="_blank" rel="noopener noreferrer" class="btn-hero" style="background: var(--secondary); margin-top: 10px;">
                     <i class="fas fa-clipboard-list"></i> Completar en Google Forms
                 </a>
             </div>
@@ -1682,7 +1680,7 @@ footer {
             <h3>Unidad Educativa Particular Despertar</h3>
         </div>
         <div class="footer-links" style="margin-bottom:20px;">
-            <a href="https://uepdespertar.edu.ec/nosotros/" target="_blank" data-i18n="ft-about">Sobre Nosotros</a>
+            <a href="https://uepdespertar.edu.ec/nosotros/" target="_blank" rel="noopener noreferrer" data-i18n="ft-about">Sobre Nosotros</a>
         </div>
         
         <div class="footer-social">
@@ -1714,14 +1712,11 @@ footer {
         <div style="display:flex; flex-direction:column; gap:12px; text-align:left;">
             <div style="display:flex; align-items:center; gap:14px; padding:12px 16px; background:var(--input-bg); border-radius:10px; color:var(--text-main); font-weight:500;">
                 <i class="fab fa-whatsapp" style="color:#25D366; font-size:1.3rem; width:28px;"></i> 
-                <a href="https://wa.me/593994769262?text=Hola,%20tengo%20una%20duda%20sobre%20SKASNU%202027" target="_blank" style="color:var(--text-main); text-decoration:none;">099 476 9262</a>
+                <a href="https://wa.me/593994769262?text=Hola,%20tengo%20una%20duda%20sobre%20SKASNU%202027" target="_blank" rel="noopener noreferrer" style="color:var(--text-main); text-decoration:none;">099 476 9262</a>
             </div>
             <div style="display:flex; align-items:center; gap:14px; padding:12px 16px; background:var(--input-bg); border-radius:10px; color:var(--text-main); font-weight:500;">
                 <i class="fas fa-phone-alt" style="color:var(--secondary); font-size:1.3rem; width:28px;"></i> 
                 <a href="tel:022046055" style="color:var(--text-main); text-decoration:none;">022 046 055</a>
-            </div>
-            <div style="display:flex; align-items:center; gap:14px; padding:12px 16px; background:var(--input-bg); border-radius:10px; color:var(--text-main); font-weight:500;">
-                <i class="fas fa-phone-alt" style="color:var(--secondary); font-size:1.3rem; width:28px;"></i> 022 046 055
             </div>
             <div style="display:flex; align-items:center; gap:14px; padding:12px 16px; background:var(--input-bg); border-radius:10px; color:var(--text-main); font-weight:500;">
                 <i class="fas fa-envelope" style="color:var(--secondary); font-size:1.3rem; width:28px;"></i>

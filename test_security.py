@@ -23,6 +23,7 @@ PUBLIC_ENDPOINTS = {
     "/health",
     "/iniciar_sesion",
     "/solicitar_recuperacion",
+    "/inscripcion_skasnu",
 }
 
 FORBIDDEN_ENDPOINTS = {
@@ -189,6 +190,12 @@ class TestStaticSecurityAudit(unittest.TestCase):
     def test_no_public_read_forced_by_default(self):
         self.assertIn('B2_PUBLIC_ACL = os.environ.get("B2_PUBLIC_ACL", "false")', self.src)
         self.assertNotIn("ExtraArgs={'ACL': 'public-read'}", self.src)
+
+    def test_skasnu_endpoint_is_rate_limited_and_escaped(self):
+        self.assertIn("/inscripcion_skasnu", self.endpoints)
+        src_fn = self.endpoints["/inscripcion_skasnu"]["source"]
+        self.assertIn("rate_limiter.check", src_fn)
+        self.assertIn("html.escape", src_fn)
 
     def test_frontend_auth_and_xss_protection_wired(self):
         for fname in ("biblioteca.html", "perfil.html", "perfiladmin.html"):

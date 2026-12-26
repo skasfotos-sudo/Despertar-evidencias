@@ -13,7 +13,6 @@
     
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 
     <style>
@@ -1115,6 +1114,28 @@ body.dark-mode .swal2-textarea {
             }
         }
     </style>
+    <script>
+        // Función para cambiar el estado activo del menú y centrar el botón clickeado
+        function activeNavAdmin(elemento) {
+            document.querySelectorAll('.bn-item').forEach(el => el.classList.remove('active'));
+            if(elemento) {
+                elemento.classList.add('active');
+                
+                // Auto-scroll del menú inferior para centrar el botón tocado
+                const nav = document.getElementById('bottomNavAdmin');
+                const navWidth = nav.offsetWidth;
+                const elLeft = elemento.offsetLeft;
+                const elWidth = elemento.offsetWidth;
+                nav.scrollTo({
+                    left: elLeft - (navWidth / 2) + (elWidth / 2),
+                    behavior: 'smooth'
+                });
+            }
+        }
+    </script>
+</head>
+
+<body>
     <nav class="bottom-nav-mobile" id="bottomNavAdmin">
         <button class="bn-item active" onclick="navTo('dashboard'); activeNavAdmin(this)">
             <i class="fas fa-chart-line"></i><span>Resumen</span>
@@ -1142,28 +1163,6 @@ body.dark-mode .swal2-textarea {
             <i class="fas fa-sign-out-alt"></i><span>Salir</span>
         </button>
     </nav>
-    <script>
-        // Función para cambiar el estado activo del menú y centrar el botón clickeado
-        function activeNavAdmin(elemento) {
-            document.querySelectorAll('.bn-item').forEach(el => el.classList.remove('active'));
-            if(elemento) {
-                elemento.classList.add('active');
-                
-                // Auto-scroll del menú inferior para centrar el botón tocado
-                const nav = document.getElementById('bottomNavAdmin');
-                const navWidth = nav.offsetWidth;
-                const elLeft = elemento.offsetLeft;
-                const elWidth = elemento.offsetWidth;
-                nav.scrollTo({
-                    left: elLeft - (navWidth / 2) + (elWidth / 2),
-                    behavior: 'smooth'
-                });
-            }
-        }
-    </script>
-</head>
-
-<body>
     <!-- HEADER IDÉNTICO AL PERFIL ESTUDIANTE -->
     <header class="main-header">
         <div class="logo-container">
@@ -1850,7 +1849,7 @@ body.dark-mode .swal2-textarea {
                         En caso de "Error SSL de Supabase" masivo, caída global del sistema o necesidad de revisar variables de entorno, el Administrador Root deberá forzar el reinicio del contenedor principal.
                     </p>
                 </div>
-                <a href="https://railway.app/" target="_blank" class="btn-primary" style="background: #0B0D0E; color: white; text-decoration: none; padding: 14px 30px; box-shadow: 0 6px 15px rgba(0,0,0,0.25); transition: 0.3s; font-size: 1.05rem;" onmouseover="this.style.transform='translateY(-3px)'" onmouseout="this.style.transform='none'">
+                <a href="https://railway.app/" target="_blank" rel="noopener noreferrer" class="btn-primary" style="background: #0B0D0E; color: white; text-decoration: none; padding: 14px 30px; box-shadow: 0 6px 15px rgba(0,0,0,0.25); transition: 0.3s; font-size: 1.05rem;" onmouseover="this.style.transform='translateY(-3px)'" onmouseout="this.style.transform='none'">
                     <i class="fas fa-server"></i> Consola Railway
                 </a>
             </div>
@@ -1937,7 +1936,7 @@ body.dark-mode .swal2-textarea {
                 <h3>Unidad Educativa Particular Despertar</h3>
             </div>
             <div class="footer-links" style="margin-bottom:20px;">
-                <a href="https://uepdespertar.edu.ec/nosotros/" target="_blank">Sobre Nosotros</a>
+                <a href="https://uepdespertar.edu.ec/nosotros/" target="_blank" rel="noopener noreferrer">Sobre Nosotros</a>
             </div>
             
             <div class="footer-social">
@@ -1971,7 +1970,7 @@ body.dark-mode .swal2-textarea {
         </button>
         <div class="lb-content-wrapper" id="lightboxContent"></div>
         <div class="lb-actions-panel">
-            <a id="lbDownloadLink" href="#" target="_blank" download class="btn-lb-action" 
+            <a id="lbDownloadLink" href="#" target="_blank" rel="noopener noreferrer" download class="btn-lb-action" 
     style="background: white; color: var(--primary);">
     <i class="fas fa-download"></i> Descargar
 </a>
@@ -2191,17 +2190,11 @@ body.dark-mode .swal2-textarea {
     function handleTouchEnd() {}
     function handleTouchMove() {}
 
-    // --- FUNCION SWIPE PARA LIGHTBOX ---
+    // --- FUNCION SWIPE PARA LIGHTBOX (ÚNICA Y FUNCIONAL) ---
     function handleSwipe() {
         const SWIPE_THRESHOLD = 50;
         if (touchEndXLightbox < touchStartXLightbox - SWIPE_THRESHOLD) imagenSiguiente();
         if (touchEndXLightbox > touchStartXLightbox + SWIPE_THRESHOLD) imagenAnterior();
-    }
-    // --- FUNCION SWIPE PARA LIGHTBOX ---
-    function handleSwipe() {
-        const SWIPE_THRESHOLD = 50;
-        if (touchEndX < touchStartX - SWIPE_THRESHOLD) imagenSiguiente();
-        if (touchEndX > touchStartX + SWIPE_THRESHOLD) imagenAnterior();
     }
     // ==========================================
     // 1. CONFIGURACIÓN E INICIALIZACIÓN
@@ -2273,50 +2266,14 @@ body.dark-mode .swal2-textarea {
     }
 
 
-    // =========================================================
-    // 2. NUEVA LÓGICA DE TEMA (BD > NAVEGADOR) - AGREGADO
-    // =========================================================
-    try {
-        // Recuperamos al usuario de la memoria temporal
-        const usuarioGuardado = sessionStorage.getItem('usuario');
-        let usuarioLogueado = null;
-        if (usuarioGuardado) usuarioLogueado = JSON.parse(usuarioGuardado);
-
-        let temaInicial = 'light';
-        
-        // Prioridad 1: Lo que diga la Base de Datos (1 = Oscuro)
-        if (usuarioLogueado && usuarioLogueado.tema === 1) {
-            temaInicial = 'dark';
-        } 
-        // Prioridad 2: Lo que diga el navegador si no hay dato en BD
-        else if (localStorage.getItem('theme') === 'dark') {
-            temaInicial = 'dark';
-        }
-        
-        // Aplicar al cuerpo de la página
-        document.body.setAttribute('data-theme', temaInicial);
-        
-        // Buscar y ajustar el icono (busca ambos IDs por seguridad)
-        let iconTheme = document.querySelector('#themeBtn i');
-        if (!iconTheme) iconTheme = document.querySelector('#themeToggle i');
-        
-        if(iconTheme) {
-            iconTheme.className = temaInicial === 'dark' ? 'fas fa-sun' : 'fas fa-moon';
-        }
-    } catch (e) { console.error("Error aplicando tema:", e); }
-    // =========================================================
-
-
     // --- CARGA DE DATOS Y CONFIGURACIÓN (OPTIMIZADO) ---
-    // (Mantenemos inicializarTema por si tiene otras configuraciones, pero la lógica de arriba manda)
     if(typeof inicializarTema === 'function') inicializarTema();
     
-    // TRUCO DE VELOCIDAD: 
     // 1. Cargamos los números del Dashboard y notificaciones INMEDIATAMENTE
     actualizarDatosDashboard(); 
     cargarSolicitudesPendientes();
     
-    // 2. Y al mismo tiempo, cargamos las tablas pesadas (Usuarios, Evidencias, Logs)
+    // 2. Y al mismo tiempo, cargamos las tablas principales (Usuarios, Evidencias, Logs)
     cargarDatosIniciales();
     
     // Configurar todas las funciones interactivas
@@ -2324,14 +2281,17 @@ body.dark-mode .swal2-textarea {
     configurarDragAndDrop();      
     configurarEventosTeclado();   
     
-    // Iniciar actualizaciones automáticas existentes
+    // Iniciar actualizaciones automáticas optimizadas (se pausan si la pestaña está en segundo plano)
     iniciarActualizacionesAutomaticas();
 
-    // --- NUEVO: ACTUALIZACIÓN DE LOGS CADA 30 SEGUNDOS ---
+    // Actualización de logs solo cuando la pestaña Seguridad está visible
     if(typeof cargarLogs === 'function') {
-        setInterval(cargarLogs, 30000);
+        setInterval(() => {
+            if (!document.hidden && document.getElementById('panel-seguridad').classList.contains('active')) {
+                cargarLogs();
+            }
+        }, 30000);
     }
-    // ----------------------------------------------------
     
     // --- EVENTOS DEL MENÚ Y UI ---
     const menuToggle = document.getElementById('menuToggle');
@@ -2361,15 +2321,16 @@ body.dark-mode .swal2-textarea {
     }
 
     function iniciarActualizacionesAutomaticas() {
-        // Actualizar dashboard y notificaciones cada 30 segundos
+        // Actualizar dashboard y notificaciones cada 30 segundos (solo si la pestaña está activa)
         intervaloActualizaciones = setInterval(() => {
+            if (document.hidden) return;
             actualizarDatosDashboard();
             cargarSolicitudesPendientes();
         }, 30000);
         
-        // Actualizar solicitudes cada 45 segundos
+        // Actualizar solicitudes cada 45 segundos solo si esa pestaña está abierta
         setInterval(() => {
-            if (document.getElementById('panel-solicitudes').classList.contains('active')) {
+            if (!document.hidden && document.getElementById('panel-solicitudes').classList.contains('active')) {
                 cargarSolicitudes();
             }
         }, 45000);
@@ -2637,26 +2598,24 @@ body.dark-mode .swal2-textarea {
     }
 
     function inicializarTema() {
-        // 1. Detectar si hay modo oscuro
-        const esOscuro = document.body.classList.contains('dark-mode') || localStorage.getItem('theme') === 'dark';
+        // Unificado con global_theme (compatible con theme anterior)
+        const savedTheme = localStorage.getItem('global_theme') || localStorage.getItem('theme');
+        const esOscuro = document.body.classList.contains('dark-mode') || savedTheme === 'dark';
         
-        // 2. Buscar el logo por su NUEVO ID
         const logo = document.getElementById('appLogo');
         const icon = document.querySelector('#themeBtn i');
 
-        // 3. Rutas de las imágenes (AJUSTADO A TUS ARCHIVOS)
         const rutaClaro = 'Img/Logo-Despertar-SKAS-Unidad-Educativa23.webp?v=1';
-        const rutaOscuro = 'Img/Logo-Despertar (Oscuro).webp?v=1'; // <-- Aquí puse .jpg porque así subiste el archivo
+        const rutaOscuro = 'Img/Logo-Despertar (Oscuro).webp?v=1';
 
-        // 4. Aplicar cambios
         if (esOscuro) {
             document.body.classList.add('dark-mode');
             if(icon) icon.className = 'fas fa-sun';
-            if(logo) logo.src = rutaOscuro; // Cambia a blanco
+            if(logo) logo.src = rutaOscuro;
         } else {
             document.body.classList.remove('dark-mode');
             if(icon) icon.className = 'fas fa-moon';
-            if(logo) logo.src = rutaClaro; // Cambia a normal
+            if(logo) logo.src = rutaClaro;
         }
     }
 
@@ -2706,7 +2665,8 @@ body.dark-mode .swal2-textarea {
             }
         }
 
-        // 4. GUARDAR PREFERENCIA (LocalStorage - Rápido)
+        // 4. GUARDAR PREFERENCIA (Unificado con global_theme)
+        localStorage.setItem('global_theme', esOscuro ? 'dark' : 'light');
         localStorage.setItem('theme', esOscuro ? 'dark' : 'light');
 
         // 5. GUARDAR EN BASE DE DATOS (Silencioso - No bloquea la UI)
@@ -3176,99 +3136,6 @@ body.dark-mode .swal2-textarea {
         const estado = _estado.toUpperCase();
         const esPendiente = estado === 'PENDIENTE' || estado === '';
         
-        let badgeClass, badgeText, tipoColor;
-        if (esPendiente) {
-            badgeClass = 'badge-pending'; badgeText = 'PENDIENTE DE ATENCIÓN'; tipoColor = 'var(--warning)';
-        } else if (estado === 'APROBADA' || estado === 'RESUELTO') {
-            badgeClass = 'badge-resolved'; badgeText = 'APROBADA / RESUELTA'; tipoColor = 'var(--secondary)';
-        } else {
-            badgeClass = 'badge-rejected'; badgeText = 'RECHAZADA'; tipoColor = 'var(--error)';
-        }
-        
-        // Buscar foto y nombre real del estudiante
-        const usuario = usuarios.find(u => u.cedula === _ci);
-        const nombreUsuario = usuario ? `${usuario.nombre} ${usuario.apellido}` : _ci || 'Usuario Desconocido';
-        const fotoUsuario = usuario && usuario.foto ? usuario.foto : 'Img/Logo_pestaña.webp';
-        
-        return `
-            <div style="background: var(--bg-card); border-radius: 16px; padding: 25px; margin-bottom: 20px; border: 1px solid var(--border-color); box-shadow: var(--shadow-soft); transition: 0.3s; position: relative; overflow: hidden;">
-                
-                <!-- Borde lateral indicador de estado -->
-                <div style="position: absolute; top: 0; left: 0; width: 6px; height: 100%; background: ${tipoColor};"></div>
-
-                <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 20px;">
-                    
-                    <!-- INFORMACIÓN DEL ESTUDIANTE Y MENSAJE -->
-                    <div style="display: flex; gap: 20px; flex: 1; min-width: 280px;">
-                        <img src="${fotoUsuario}" style="width: 55px; height: 55px; border-radius: 50%; object-fit: cover; border: 2px solid var(--primary-light); flex-shrink: 0;" onerror="this.src='Img/Logo_pestaña.webp'">
-                        
-                        <div style="flex: 1;">
-                            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap;">
-                                <h4 style="color: var(--text-main); font-size: 1.15rem; margin: 0; font-weight: 700;">${nombreUsuario}</h4>
-                                <span class="request-badge ${badgeClass}" style="font-size: 0.75rem; padding: 3px 10px;">${badgeText}</span>
-                            </div>
-                            
-                            <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 10px;">
-                                <span><i class="fas fa-id-card"></i> CI: ${_ci}</span> &bull; 
-                                <span><i class="fas fa-tag"></i> ${_tipo.replace(/_/g, ' ')}</span> &bull; 
-                                <span><i class="far fa-clock"></i> ${formatearFecha(_fecha)}</span>
-                            </div>
-
-                            <!-- Burbuja del Mensaje del Estudiante -->
-                            <div style="background: var(--bg-input); padding: 12px 16px; border-radius: 10px; border: 1px solid var(--border-color); font-size: 0.95rem; color: var(--text-main); margin-top: 8px;">
-                                <strong style="color: var(--primary); font-size: 0.8rem; display: block; margin-bottom: 2px; text-transform: uppercase;">Mensaje del Estudiante:</strong>
-                                ${_detalle}
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- ZONA DE ACCIÓN O RESPUESTA -->
-                    <div style="min-width: 220px; flex-shrink: 0; display: flex; flex-direction: column; justify-content: center; align-items: flex-end; gap: 10px;">
-                        ${esPendiente ? `
-                            <button class="btn-primary" onclick="procesarSolicitudDesdeCard('${_tipo}',${_id})" style="background: var(--primary); padding: 12px 25px; border-radius: 12px; width: 100%; justify-content: center; box-shadow: 0 4px 12px rgba(106, 13, 173, 0.25);">
-                                <i class="fas fa-reply"></i> Responder Petición
-                            </button>
-                        ` : `
-                            <div style="background: var(--bg-input); padding: 12px; border-radius: 10px; border: 1px solid var(--border-color); width: 100%; font-size: 0.85rem;">
-                                <span style="color: var(--primary); font-weight: 600; display: block; margin-bottom: 4px;"><i class="fas fa-check-circle"></i> Gestionado por ${_resueltoPor}</span>
-                                <p style="color: var(--text-sec); margin: 0; font-style: italic;">"${_respuesta || 'Sin comentarios'}"</p>
-                            </div>
-                        `}
-                    </div>
-
-                </div>
-
-                ${_url ? `
-                    <div style="margin-top: 20px; padding-top: 15px; border-top: 1px solid var(--border-color); display: flex; align-items: center; gap: 15px;">
-                        <span style="font-size: 0.85rem; color: var(--text-sec); font-weight: 600;">Evidencia adjunta:</span>
-                        <div style="position: relative; width: 60px; height: 60px; border-radius: 8px; overflow: hidden; cursor: pointer; border: 1px solid var(--border-color);" onclick="abrirPrevisualizacion('${_url}')">
-                            <img src="${_url}" style="width: 100%; height: 100%; object-fit: cover;" onerror="this.src='Img/Logo_pestaña.webp'">
-                            <div style="position: absolute; inset: 0; background: rgba(0,0,0,0.3); display: flex; align-items: center; justify-content: center; color: white; font-size: 0.9rem;">
-                                <i class="fas fa-search-plus"></i>
-                            </div>
-                        </div>
-                    </div>
-                ` : ''}
-
-            </div>
-        `;
-    }
-
-    function crearCardSolicitud(sol) {
-        const _estado = sol.estado || sol.Estado || '';
-        const _tipo = sol.tipo || sol.Tipo || 'Solicitud';
-        const _detalle = sol.detalle || sol.Detalle || 'Sin detalles';
-        const _fecha = sol.fecha || sol.Fecha;
-        const _ci = sol.ci_solicitante || sol.CI_Solicitante;
-        const _id = sol.id || sol.ID;
-        const _email = sol.email || sol.Email;
-        const _url = sol.evidencia_reportada_url || sol.Evidencia_Reportada_Url;
-        const _resueltoPor = sol.resuelto_por || sol.Resuelto_Por || 'Admin';
-        const _respuesta = sol.respuesta || sol.Respuesta;
-
-        const estado = _estado.toUpperCase();
-        const esPendiente = estado === 'PENDIENTE' || estado === '';
-        
         let badgeClass, badgeText;
         if (esPendiente) { badgeClass = 'badge-pending'; badgeText = 'PENDIENTE'; } 
         else if (estado === 'APROBADA' || estado === 'RESUELTO') { badgeClass = 'badge-resolved'; badgeText = 'RESUELTA'; } 
@@ -3329,117 +3196,6 @@ body.dark-mode .swal2-textarea {
                 ` : ''}
             </div>
         `;
-    }
-
-    function procesarSolicitudDesdeCard(tipoRaw, solicitudId) {
-        solicitudActualId = solicitudId;
-
-        const solicitud = solicitudes.find(s => (s.id || s.ID) == solicitudId);
-        if (!solicitud) return;
-
-        const ci = solicitud.ci_solicitante || solicitud.CI_Solicitante;
-        const detalle = solicitud.detalle || solicitud.Detalle || 'Sin detalles';
-        const evidenciaUrl = solicitud.Url_Archivo || solicitud.url_archivo || solicitud.evidencia_url || solicitud.evidencia_reportada_url || solicitud.Evidencia_Reportada_Url;
-        
-        const usuario = usuarios.find(u => (u.cedula || u.CI) == ci);
-        const nombreUsuario = usuario ? `${usuario.nombre} ${usuario.apellido}` : ci;
-        const tipoLimpio = tipoRaw.replace(/_/g, ' ');
-
-        let htmlPrevisualizacion = '';
-        if (evidenciaUrl) {
-            htmlPrevisualizacion = `
-                <div style="margin-top:15px; text-align:center;">
-                    <img src="${evidenciaUrl}" style="max-width:100%; max-height:200px; border-radius:10px; box-shadow:var(--shadow-card); cursor:pointer;" onclick="window.open(this.src, '_blank')" title="Ampliar Imagen">
-                </div>`;
-        }
-
-        let html = `
-            <h3 style="color:var(--primary); margin-bottom:20px; font-size:1.5rem; text-align:center;">
-                <i class="fas fa-clipboard-check"></i> Gestión de Solicitud
-            </h3>
-            <div class="info-bloque">
-                <p><strong><i class="fas fa-user"></i> Estudiante:</strong> ${nombreUsuario}</p>
-                <p><strong><i class="fas fa-tag"></i> Asunto:</strong> ${tipoLimpio}</p>
-                <p><strong><i class="fas fa-comment-dots"></i> Mensaje:</strong> <em>"${detalle}"</em></p>
-            </div>
-        `;
-
-        if (tipoRaw === 'REPORTE_EVIDENCIA') {
-            html += `
-                <div style="border:2px dashed var(--error); padding:15px; border-radius:12px; margin-bottom:20px; background:rgba(211,47,47,0.05);">
-                    <p style="color:var(--error); font-weight:bold; margin:0; text-align:center;"><i class="fas fa-exclamation-triangle"></i> El estudiante indica que esta foto es incorrecta</p>
-                    ${htmlPrevisualizacion}
-                </div>
-                <div class="form-group">
-                    <label>Respuesta (Opcional):</label>
-                    <textarea id="mensajeAdmin" class="form-control" rows="2" placeholder="Ej: Revisado y eliminado de tu perfil."></textarea>
-                </div>
-                <div class="botones-accion">
-                    <button class="btn-primary" onclick="enviarGestion(${solicitudId}, 'aprobar')" style="background:var(--error);">
-                        <i class="fas fa-trash-alt"></i> Aceptar (Borrar Foto)
-                    </button>
-                    <button class="btn-primary" onclick="enviarGestion(${solicitudId}, 'rechazar')" style="background:var(--text-sec);">
-                        <i class="fas fa-times"></i> Ignorar Reporte
-                    </button>
-                </div>
-            `;
-        } 
-        else if (tipoRaw === 'SUBIR_EVIDENCIA') {
-            html += `
-                <div style="border:2px dashed var(--secondary); padding:15px; border-radius:12px; margin-bottom:20px; background:rgba(46,139,87,0.05);">
-                    <p style="color:var(--secondary); font-weight:bold; margin:0; text-align:center;"><i class="fas fa-cloud-upload-alt"></i> Archivo propuesto para subir</p>
-                    ${htmlPrevisualizacion}
-                </div>
-                <div class="form-group">
-                    <label>Comentario al estudiante:</label>
-                    <textarea id="mensajeAdmin" class="form-control" rows="2" placeholder="Ej: Aprobada, excelente trabajo."></textarea>
-                </div>
-                <div class="botones-accion">
-                    <button class="btn-primary" onclick="enviarGestion(${solicitudId}, 'aprobar')" style="background:var(--secondary);">
-                        <i class="fas fa-check-circle"></i> Aprobar Subida
-                    </button>
-                    <button class="btn-primary" onclick="enviarGestion(${solicitudId}, 'rechazar')" style="background:var(--error);">
-                        <i class="fas fa-ban"></i> Rechazar y Borrar
-                    </button>
-                </div>
-            `;
-        }
-        else if (tipoRaw === 'RECUPERACION_CONTRASENA') {
-            html += `
-                <div style="background:rgba(2,136,209,0.1); padding:15px; border-radius:12px; margin-bottom:20px; border-left:4px solid var(--info);">
-                    <p style="font-size:0.95rem; color:var(--text-main); margin-bottom:10px;"><strong><i class="fas fa-envelope"></i> Acción de Sistema:</strong></p>
-                    <p style="font-size:0.9rem; color:var(--text-sec);">Escribe una nueva contraseña provisional. El sistema enviará un correo automáticamente al estudiante.</p>
-                </div>
-                <div class="form-group">
-                    <label style="font-weight:700;">Nueva Contraseña Provisional *</label>
-                    <input type="text" id="mensajeAdmin" class="form-control" placeholder="Ej: ClaveNueva2026" required style="font-family:monospace; font-size:1.1rem; letter-spacing:1px;">
-                </div>
-                <div class="botones-accion">
-                    <button class="btn-primary" onclick="enviarGestion(${solicitudId}, 'aprobar')" style="background:var(--info);">
-                        <i class="fas fa-paper-plane"></i> Establecer y Enviar
-                    </button>
-                    <button class="btn-primary" onclick="enviarGestion(${solicitudId}, 'rechazar')" style="background:var(--text-sec);">
-                        <i class="fas fa-times"></i> Ignorar
-                    </button>
-                </div>
-            `;
-        }
-        else { 
-            html += `
-                <div class="form-group">
-                    <label style="font-weight:700;">Redacta tu Respuesta:</label>
-                    <textarea id="mensajeAdmin" class="form-control" rows="4" placeholder="Escribe aquí tu respuesta para el estudiante..."></textarea>
-                </div>
-                <div class="botones-accion">
-                    <button class="btn-primary" onclick="enviarGestion(${solicitudId}, 'aprobar')" style="background:var(--primary); width:100%;">
-                        <i class="fas fa-reply"></i> Enviar Respuesta
-                    </button>
-                </div>
-            `;
-        }
-
-        document.getElementById('modalSolicitudContenido').innerHTML = html;
-        document.getElementById('modalResponderSolicitud').classList.add('active');
     }
 
 // ==========================================
@@ -3679,60 +3435,6 @@ function procesarSolicitudDesdeCard(tipoRaw, solicitudId) {
     document.getElementById('modalResponderSolicitud').classList.add('active');
 }
 
-// --- FUNCIÓN NUEVA: LIMPIAR HISTORIAL VISUALMENTE ---
-async function limpiarSolicitudesAntiguas() {
-    const confirmacion = await Swal.fire({
-        title: '¿Limpiar historial?',
-        text: "Se ocultarán de la vista las solicitudes que ya fueron resueltas o rechazadas para dejar la bandeja limpia.",
-        icon: 'question',
-        showCancelButton: true,
-        confirmButtonColor: '#d32f2f',
-        confirmButtonText: 'Sí, limpiar',
-        cancelButtonText: 'Cancelar'
-    });
-
-    if (!confirmacion.isConfirmed) return;
-
-    try {
-        // Simulación de carga
-        Swal.fire({
-            title: 'Limpiando...',
-            timer: 800,
-            didOpen: () => Swal.showLoading()
-        });
-        
-        // Recargamos los datos frescos
-        await cargarSolicitudes();
-        
-        // Filtro visual forzado: Solo mostramos las PENDIENTES
-        const container = document.getElementById('requestsContainer');
-        const pendientes = solicitudes.filter(s => (s.Estado || '').toUpperCase() === 'PENDIENTE');
-        
-        if(container) {
-            container.innerHTML = '';
-            if (pendientes.length > 0) {
-                container.innerHTML += `
-                    <h3 style="color:var(--primary); margin-bottom:15px; border-bottom:2px solid var(--primary); padding-bottom:10px;">
-                        <i class="fas fa-clock"></i> Solicitudes Pendientes (${pendientes.length})
-                    </h3>`;
-                pendientes.forEach(solicitud => {
-                    container.innerHTML += crearCardSolicitud(solicitud);
-                });
-            } else {
-                container.innerHTML = `
-                    <div class="empty-state" style="display:flex;">
-                        <i class="fas fa-check-circle" style="font-size:5rem; opacity:0.2; margin-bottom:25px; color:var(--secondary);"></i>
-                        <h3>Todo limpio</h3>
-                        <p>No hay solicitudes pendientes en pantalla.</p>
-                    </div>`;
-            }
-        }
-        
-    } catch (e) {
-        console.error(e);
-    }
-}
-
     // ==========================================
     // 6. FUNCIONES DE EVIDENCIAS
     // ==========================================
@@ -3881,15 +3583,14 @@ async function limpiarSolicitudesAntiguas() {
         if (vacio) vacio.style.display = 'none';
         
         evidenciasNormales.forEach((evidencia, index) => {
+            const urlArchivo = evidencia.Url_Archivo || evidencia.url_archivo || '';
+            const idEvidencia = evidencia.id || evidencia.ID;
+
             const tarjeta = document.createElement('div');
             tarjeta.className = `evidence-card ${modoSeleccion ? 'selection-mode-active' : ''}`;
             tarjeta.addEventListener('touchstart', (e) => handleTouchStart(e, idEvidencia), {passive: true});
             tarjeta.addEventListener('touchend', handleTouchEnd);
             tarjeta.addEventListener('touchmove', handleTouchMove);
-            
-            // Lógica robusta para obtener URL (soporta mayúsculas/minúsculas de DB)
-            const urlArchivo = evidencia.Url_Archivo || evidencia.url_archivo || '';
-            const idEvidencia = evidencia.id || evidencia.ID;
             
 
             // Detectar tipo de archivo (ignorando query string de URLs prefirmadas)
@@ -4016,12 +3717,6 @@ function configurarEventosTeclado() {
         touchEndXLightbox = e.changedTouches[0].screenX; 
         handleSwipe(); 
     }, {passive: true});
-}
-
-function handleSwipe() {
-    const SWIPE_THRESHOLD = 50;
-    if (touchEndX < touchStartX - SWIPE_THRESHOLD) imagenSiguiente();
-    if (touchEndX > touchStartX + SWIPE_THRESHOLD) imagenAnterior();
 }
 
 // 1. Visor para la Galería de Estudiantes
@@ -4224,29 +3919,6 @@ async function eliminarEvidenciaActual() {
             console.error(error);
             Swal.fire('Error', 'No se pudo eliminar: ' + error.message, 'error');
         }
-    }
-}
-
-async function fijarFotoPerfil(cedula, urlFoto) {
-    try {
-        Swal.fire({ title: 'Actualizando perfil...', didOpen: () => { Swal.showLoading(); }});
-        const res = await fetch(`${API_URL}/establecer_foto_perfil`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cedula: cedula, url_foto: urlFoto })
-        });
-        const data = await res.json();
-        if (res.ok && data.status === 'ok') {
-            await cargarDatosIniciales();
-            estudianteActual = usuarios.find(u => u.cedula === cedula);
-            await verEvidenciasEstudiante(estudianteActual);
-            abrirModalReferencias(); 
-            Swal.fire({ title: '¡Actualizado!', text: 'La foto principal ha sido cambiada.', icon: 'success', timer: 1500, showConfirmButton: false });
-        } else {
-            throw new Error(data.mensaje || 'Error al actualizar');
-        }
-    } catch (error) {
-        Swal.fire('Error', error.message, 'error');
     }
 }
 
@@ -4766,42 +4438,6 @@ async function fijarFotoPerfil(cedula, urlFoto) {
         } catch (error) {
             console.error(error);
             Swal.fire('Error', `No se pudo descargar: ${error.message}`, 'error');
-        }
-    }
-
-    async function optimizarSistema() {
-        const confirmacion = await Swal.fire({
-            title: '¿Optimizar sistema?',
-            html: `¿Deseas optimizar el sistema y limpiar caché? Esto puede mejorar el rendimiento.<br><br>
-                   <strong style="color: #d32f2f; font-size: 0.95rem; border: 1px solid #d32f2f; padding: 10px; display: inline-block; border-radius: 8px; background: rgba(211, 47, 47, 0.05);">
-                   ⚠️ ALERTA DE PÉRDIDA DE DATOS: Al realizar esta acción, TODOS los archivos en la "Bandeja de Pendientes" se eliminarán permanentemente de la nube. Revísalos antes de continuar.
-                   </strong>`,
-            icon: 'warning',
-            showCancelButton: true,
-            confirmButtonColor: '#6A0DAD',
-            cancelButtonColor: '#5f6368',
-            confirmButtonText: 'Sí, optimizar',
-            cancelButtonText: 'Cancelar'
-        });
-        
-        if (!confirmacion.isConfirmed) return;
-    
-        
-        try {
-            const respuesta = await fetch(`${API_URL}/optimizar_sistema`, {
-                method: 'POST'
-            });
-            
-            const resultado = await respuesta.json();
-            
-            if (resultado.status === 'ok') {
-                mostrarMensaje('Sistema optimizado correctamente', 'success');
-                await cargarDatosIniciales();
-            } else {
-                mostrarMensaje('Error al optimizar sistema', 'error');
-            }
-        } catch (error) {
-            mostrarMensaje('Error de conexión: ' + error.message, 'error');
         }
     }
 
@@ -5397,8 +5033,10 @@ function abrirModalReferencias() {
             const url = ref.Url_Archivo || ref.url_archivo;
             const id = ref.id || ref.ID;
             
-            // Verificamos si esta foto es la que el estudiante tiene actualmente
-            const esPerfilActual = (url === estudianteActual.foto);
+            // Verificamos si esta foto es la que el estudiante tiene actualmente (ignorando firma temporal ?X-Amz-...)
+            const urlBaseRef = (url || '').split('?')[0];
+            const urlBasePerfil = (estudianteActual.foto || '').split('?')[0];
+            const esPerfilActual = Boolean(urlBaseRef && urlBaseRef === urlBasePerfil);
             const bordeActivo = esPerfilActual ? 'border: 3px solid var(--primary);' : 'border: 1px solid var(--border-color);';
             
             grid.innerHTML += `
@@ -5916,7 +5554,7 @@ function initInteractiveZoom(img) {
             btnGlobo.classList.remove('visible');
             btnGlobo.classList.remove('hidden'); // Reseteamos el hidden forzado
         }
-    });
+    }, { passive: true });
 
     </script>
 </body>

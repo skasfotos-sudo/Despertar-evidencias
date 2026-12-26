@@ -15,7 +15,6 @@ import boto3
 import cv2
 import numpy as np
 import tempfile
-import smtplib
 import pytz
 import json
 import io
@@ -26,14 +25,12 @@ from collections import defaultdict
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import jwt
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from typing import Optional, List
 from fastapi import FastAPI, UploadFile, Form, HTTPException, BackgroundTasks, Request, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from passlib.context import CryptContext
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from botocore.config import Config
 from pydantic import BaseModel
 from fastapi.encoders import jsonable_encoder
@@ -3353,13 +3350,12 @@ def limpieza_duplicados_startup():
             if "backblazeb2.com" in url or "s3" in url:
                 if s3_client:
                     try:
-                        parsed = urlparse(url)
-                        key = parsed.path.lstrip('/')
-                        meta = s3_client.head_object(Bucket=BUCKET_NAME, Key=key)
-                        peso_kb = meta['ContentLength'] / 1024
-                        
-                        c.execute("UPDATE Evidencias SET Tamanio_KB = %s WHERE id = %s", (peso_kb, ev_id))
-                        actualizados_peso += 1
+                        key = extraer_key_b2(url)
+                        if key:
+                            meta = s3_client.head_object(Bucket=BUCKET_NAME, Key=key)
+                            peso_kb = meta['ContentLength'] / 1024
+                            c.execute("UPDATE Evidencias SET Tamanio_KB = %s WHERE id = %s", (peso_kb, ev_id))
+                            actualizados_peso += 1
                     except Exception as e:
                         error_msg = str(e)
                         if "404" in error_msg or "Not Found" in error_msg:

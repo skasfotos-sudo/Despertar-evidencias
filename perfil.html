@@ -1143,6 +1143,9 @@ body.dark-mode .swal2-textarea {
             }
         }
     </style>
+</head>
+
+<body class="profile-page">
     <nav class="bottom-nav-mobile">
         <button class="bn-item active" onclick="location.reload()">
             <i class="fas fa-id-card"></i><span>Mi Perfil</span>
@@ -1157,9 +1160,6 @@ body.dark-mode .swal2-textarea {
             <i class="fas fa-power-off"></i><span>Salir</span>
         </button>
     </nav>
-</head>
-
-<body class="profile-page">
 
     <header class="main-header">
         <div class="logo-container">
@@ -1271,7 +1271,7 @@ body.dark-mode .swal2-textarea {
         <button class="lb-nav-btn lb-next" onclick="nextImage(event)" title="Siguiente"><i class="fas fa-chevron-right"></i></button>
         <div class="lb-content-wrapper" id="lightboxContent"></div>
         <div class="lb-actions-panel">
-            <a id="lbDownloadLink" href="#" target="_blank" download class="btn-lb-action" style="background: white; color: var(--primary);">
+            <a id="lbDownloadLink" href="#" target="_blank" rel="noopener noreferrer" download class="btn-lb-action" style="background: white; color: var(--primary);">
                 <i class="fas fa-download"></i> Descargar
             </a>
             <button class="btn-lb-action btn-lb-report" onclick="reportarEvidenciaActual()">
@@ -1360,7 +1360,7 @@ body.dark-mode .swal2-textarea {
                 <h3>Unidad Educativa Particular Despertar</h3>
             </div>
             <div class="footer-links" style="margin-bottom:20px;">
-                <a href="https://uepdespertar.edu.ec/nosotros/" target="_blank">Sobre Nosotros</a>
+                <a href="https://uepdespertar.edu.ec/nosotros/" target="_blank" rel="noopener noreferrer">Sobre Nosotros</a>
             </div>
             
             <div class="footer-social">
@@ -1466,56 +1466,16 @@ body.dark-mode .swal2-textarea {
     // 2. VARIABLES DE GESTOS (Declaradas una sola vez aquí)
     let pressTimer;
     let isPressing = false;
-let touchStartX = 0;
-let touchEndX = 0;
+    let touchStartX = 0;
+    let touchEndX = 0;
 
-function configurarEventosTeclado() {
-    document.addEventListener('keydown', (e) => {
-        const lightbox = document.getElementById('lightbox');
-        if (!lightbox.classList.contains('active')) return;
-        
-        switch(e.key) {
-            case 'Escape': cerrarLightbox(); break;
-            case 'ArrowLeft': imagenAnterior(e); break;
-            case 'ArrowRight': imagenSiguiente(e); break;
-            // Solo para perfiladmin.html, si no existe no pasa nada:
-            case 'Delete': if(typeof eliminarEvidenciaActual === 'function') eliminarEvidenciaActual(); break;
-        }
-    });
-
-    const lbContent = document.getElementById('lightbox');
-    
-    lbContent.addEventListener('touchstart', e => { 
-        // ESCUDO: Si tocas el documento o la imagen, ignoramos el swipe para permitir hacer scroll
-        if(e.target.closest('.visor-doc-wrapper') || e.target.closest('.lb-media-item')) return;
-        touchStartX = e.changedTouches[0].screenX; 
-    }, {passive: true});
-
-    lbContent.addEventListener('touchend', e => { 
-        if(e.target.closest('.visor-doc-wrapper') || e.target.closest('.lb-media-item')) return;
-        touchEndX = e.changedTouches[0].screenX; 
-        handleSwipe(); 
-    }, {passive: true});
-}
-
-function handleSwipe() {
-    const SWIPE_THRESHOLD = 50;
-    if (touchEndX < touchStartX - SWIPE_THRESHOLD) imagenSiguiente();
-    if (touchEndX > touchStartX + SWIPE_THRESHOLD) imagenAnterior();
-}
-
-    // 5. INICIALIZACIÓN
     // 5. INICIALIZACIÓN
     document.addEventListener('DOMContentLoaded', () => {
         try {
             if(typeof initTheme === 'function') initTheme();
             if(typeof verificarAuth === 'function') verificarAuth();
-            
-            // Eliminamos las referencias a menuToggle, closeMenu y overlayMenu que causaban el error
-            
-            if(typeof handleScroll === 'function') window.addEventListener('scroll', handleScroll);
-            if(typeof setupLightboxNavigation === 'function') setupLightboxNavigation(); 
-            
+            if(typeof handleScroll === 'function') window.addEventListener('scroll', handleScroll, { passive: true });
+            if(typeof setupLightboxNavigation === 'function') setupLightboxNavigation();
         } catch (error) { console.error("Error init:", error); }
     });
         // =========================================================================
@@ -1763,144 +1723,6 @@ async function cargarNotificacionesEstudiante(cedula) {
         }
     }
 
-        function generarNotificacionesDesdeSolicitudes(solicitudes) {
-            appState.notificaciones = [];
-            
-            // 1. Bienvenida
-            appState.notificaciones.push({
-                id: 0,
-                titulo: "Bienvenido/a",
-                mensaje: "Tu perfil está activo.",
-                tipo: "info",
-                fecha: "Hoy",
-                leida: true
-            });
-            
-            const mensajesVistos = new Set();
-
-            solicitudes.forEach((solicitud, index) => {
-                let tipo = "info";
-                let titulo = "Estado de Solicitud";
-                let mensajeBase = "";
-                
-                // Extraer la respuesta del admin (Maneja mayúsculas/minúsculas por si acaso)
-                const respuestaAdmin = solicitud.Respuesta || solicitud.respuesta || '';
-
-                if (solicitud.Estado === 'APROBADA') {
-                    tipo = "success";
-                    titulo = "¡Solicitud Aprobada!";
-                    mensajeBase = `Tu solicitud "${solicitud.Tipo.replace(/_/g, ' ')}" fue ACEPTADA.`;
-                } else if (solicitud.Estado === 'RECHAZADA') {
-                    tipo = "error";
-                    titulo = "Solicitud Rechazada";
-                    mensajeBase = `Tu solicitud "${solicitud.Tipo.replace(/_/g, ' ')}" fue DENEGADA.`;
-                } else if (solicitud.Estado === 'PENDIENTE') {
-                    tipo = "warning";
-                    titulo = "En Revisión";
-                    mensajeBase = `Tu solicitud "${solicitud.Tipo.replace(/_/g, ' ')}" está siendo revisada.`;
-                }
-                
-                // Construir el mensaje final CON la respuesta del admin visible (escapada contra XSS)
-                let mensajeFinal = escapeHTML(mensajeBase);
-                if (respuestaAdmin) {
-                     mensajeFinal += `<br><br><strong>💬 Admin dice:</strong> <em>"${escapeHTML(respuestaAdmin)}"</em>`;
-                } else if (solicitud.Estado === 'RECHAZADA') {
-                    mensajeFinal += `<br><br><em>(Sin comentarios del admin)</em>`;
-                }
-
-                // Evitar duplicados
-                const firmaUnica = `${solicitud.Tipo}-${solicitud.Estado}-${respuestaAdmin}`;
-
-                if (mensajeBase && !mensajesVistos.has(firmaUnica)) {
-                    mensajesVistos.add(firmaUnica);
-                    
-                    appState.notificaciones.push({
-                        id: index + 1,
-                        titulo: titulo,
-                        mensaje: mensajeFinal, // Aquí va el mensaje con HTML (br, strong)
-                        tipo: tipo,
-                        fecha: formatearFechaCorta(solicitud.Fecha),
-                        leida: false
-                    });
-                }
-            });
-            
-            renderNotificaciones();
-        }
-        
-        // Asegúrate de que renderNotificaciones use .innerHTML en lugar de .textContent para que se vean las negritas
-        function renderNotificaciones() {
-            const lista = document.getElementById('notisList');
-            const badge = document.getElementById('notisBadge');
-            const noLeidas = appState.notificaciones.filter(n => !n.leida).length;
-            
-            if (noLeidas > 0) {
-                badge.style.display = 'flex';
-                badge.textContent = noLeidas;
-            } else {
-                badge.style.display = 'none';
-            }
-            
-            lista.innerHTML = '';
-            
-            if(appState.notificaciones.length === 0) {
-                lista.innerHTML = `<div style="padding:20px;text-align:center;color:#999;">Sin notificaciones</div>`;
-                return;
-            }
-
-            appState.notificaciones.forEach(notis => {
-                const item = document.createElement('div');
-                item.className = `noti-item ${notis.leida ? '' : 'unread'}`;
-                
-                let iconClass = notis.tipo; 
-                let iconSymbol = notis.tipo === 'success' ? '<i class="fas fa-check"></i>' : 
-                                 notis.tipo === 'error' ? '<i class="fas fa-times"></i>' : 
-                                 '<i class="fas fa-info"></i>';
-                
-                // Usamos innerHTML en el párrafo para que se renderice el <br> y <strong>
-                item.innerHTML = `
-                    <div class="noti-icon ${iconClass}">${iconSymbol}</div>
-                    <div class="noti-content" style="width:100%;">
-                        <h4>${notis.titulo}</h4>
-                        <p style="white-space: pre-wrap;">${notis.mensaje}</p>
-                        <span class="noti-time">${notis.fecha}</span>
-                    </div>`;
-                lista.appendChild(item);
-            });
-        }
-
-        // Función auxiliar para fechas cortas en notificaciones
-        function formatearFechaCorta(fechaString) {
-            if (!fechaString) return "Reciente";
-            const fecha = new Date(fechaString);
-            return fecha.toLocaleDateString();
-        }
-
-        function generarNotificacionesBasicas() {
-            appState.notificaciones = [];
-            
-            if (appState.galeria.length > 0) {
-                appState.notificaciones.push({
-                    id: 1,
-                    titulo: "Datos Sincronizados",
-                    mensaje: `Tienes ${appState.galeria.length} evidencias aprobadas y visibles.`,
-                    tipo: "success",
-                    fecha: "Ahora",
-                    leida: false
-                });
-            } else {
-                appState.notificaciones.push({
-                    id: 0,
-                    titulo: "Bienvenido",
-                    mensaje: "Tu perfil está activo. Aún no tienes evidencias aprobadas.",
-                    tipo: "info",
-                    fecha: "Ahora",
-                    leida: false
-                });
-            }
-            renderNotificaciones();
-        }
-
         function renderNotificaciones() {
             const lista = document.getElementById('notisList');
             const badge = document.getElementById('notisBadge');
@@ -1925,7 +1747,6 @@ async function cargarNotificacionesEstudiante(cedula) {
                 const item = document.createElement('div');
                 item.className = `noti-item ${notis.leida ? '' : 'unread'}`;
                 
-                // Determinar clase CSS para el icono según tipo
                 let iconClass = '';
                 let iconSymbol = '';
                 
@@ -1949,9 +1770,9 @@ async function cargarNotificacionesEstudiante(cedula) {
                 
                 item.innerHTML = `<div class="noti-icon ${iconClass}">${iconSymbol}</div>
                                   <div class="noti-content">
-                                    <h4>${notis.titulo}</h4>
-                                    <p>${notis.mensaje}</p>
-                                    <span class="noti-time">${notis.fecha}</span>
+                                    <h4>${escapeHTML(notis.titulo)}</h4>
+                                    <p>${escapeHTML(notis.mensaje)}</p>
+                                    <span class="noti-time">${escapeHTML(notis.fecha)}</span>
                                   </div>`;
                 lista.appendChild(item);
             });
@@ -2095,14 +1916,6 @@ async function cargarNotificacionesEstudiante(cedula) {
         // =========================================================================
         // 3. UTILIDADES GALERÍA Y VISUALIZACIÓN
         // =========================================================================
-        
-        function obtenerTipo(url) {
-            if(!url) return 'documento';
-            const ext = url.split('?')[0].split('.').pop().toLowerCase();
-            if(['jpg','jpeg','png','webp','gif'].includes(ext)) return 'imagen';
-            if(['mp4','webm','mov'].includes(ext)) return 'video';
-            return 'documento';
-        }
 
         function filtrarGaleria(filtro, btn) {
             if(btn) {
@@ -2208,8 +2021,8 @@ async function cargarNotificacionesEstudiante(cedula) {
         function handleTouchEnd() { clearTimeout(pressTimer); isPressing = false; }
         function handleTouchMove() { clearTimeout(pressTimer); isPressing = false; }
 
-        function toggleModoSeleccion() {
-            appState.modoSeleccion = !appState.modoSeleccion;
+        function toggleModoSeleccion(forzarEstado) {
+            appState.modoSeleccion = typeof forzarEstado === 'boolean' ? forzarEstado : !appState.modoSeleccion;
             const barra = document.getElementById('floatingBar');
             const btn = document.getElementById('btnSelectMode');
             const btnGlobo = document.getElementById('floatingSelectBtn');
@@ -2712,40 +2525,6 @@ function initInteractiveZoom(img) {
         applyTransform(); 
     });
 }
-
-
-// ==========================================
-    // SENSOR DE SCROLL PARA EL GLOBO DE SELECCIÓN
-    // ==========================================
-    // ==========================================
-// SENSOR DE SCROLL PARA EL GLOBO DE SELECCIÓN (BLINDADO)
-// ==========================================
-window.addEventListener('scroll', () => {
-    const btnOriginal = document.getElementById('btnSelectMode');
-    const btnGlobo = document.getElementById('floatingSelectBtn');
-    
-    // Si no existen los botones en esta vista, salimos de forma segura sin romper la consola
-    if (!btnOriginal || !btnGlobo) return;
-
-    // Medir dónde está el botón original de la toolbar
-    const rect = btnOriginal.getBoundingClientRect();
-    
-    // Si el modo selección ya está activo, aseguramos que el globo esté oculto
-    if (typeof modoSeleccion !== 'undefined' && modoSeleccion) {
-        btnGlobo.classList.add('hidden');
-        btnGlobo.classList.remove('visible');
-    } 
-    // Si bajamos la pantalla y el botón original desaparece por arriba
-    else if (rect.bottom < 80) {
-        btnGlobo.classList.remove('hidden');
-        btnGlobo.classList.add('visible');
-    } 
-    // Si volvemos a subir y se ve el botón original
-    else {
-        btnGlobo.classList.remove('visible');
-        btnGlobo.classList.remove('hidden');
-    }
-});
     </script>
 </body>
 </html>
