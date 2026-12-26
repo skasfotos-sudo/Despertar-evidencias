@@ -1467,7 +1467,7 @@ footer {
         </div>
         <p class="note" style="margin-bottom: 20px;" data-i18n="ins-note"><i class="fas fa-check-circle"></i> Incluye materiales, refrigerios, almuerzo los tres días, certificación individual y acceso a todas las actividades.</p>
         <p class="note" style="margin-bottom: 20px; color: var(--primary); font-weight: 600;" data-i18n="ins-pres">
-    <i class="fas fa-star"></i> <strong>Beca del 100%:</strong> Las personas seleccionadas para la Presidencia no pagan ningún valor de inscripción.</p>"
+    <i class="fas fa-star"></i> <strong>Beca del 100%:</strong> Las personas seleccionadas para la Presidencia no pagan ningún valor de inscripción.</p>
 
         <!-- SISTEMA DE PESTAÑAS -->
         <div class="form-tabs">
@@ -1480,14 +1480,15 @@ footer {
         <div id="form-inst" class="form-wrapper active">
             <form onsubmit="handleSkasnuForm(event, 'inst')" class="registration-form" style="margin-top:0;">
                 <input type="hidden" name="_subject" value="NUEVA SOLICITUD DE COLEGIO - SKASNU 2027">
-                <!-- BORRA O COMENTA ESTA LÍNEA -->
-                <!-- <input type="hidden" name="_cc" value="tippabloeducacion@gmail.com"> -->
+                <input type="hidden" name="_cc" value="tippabloeducacion@gmail.com">
+                <input type="hidden" name="_captcha" value="false">
+                <input type="hidden" name="_template" value="table">
                 <input type="hidden" name="Tipo_Registro" value="Institución Educativa">
 
                 <div class="form-row">
                     <div class="form-group">
                         <label data-i18n="form-school">Nombre de la Institución Educativa *</label>
-                        <input type="text" name="Institución" class="form-control" required placeholder="Ej. Unidad Educativa xyz">
+                        <input type="text" name="Institucion" class="form-control" required placeholder="Ej. Unidad Educativa xyz">
                     </div>
                     <div class="form-group">
                         <label data-i18n="form-city">Ciudad / Sector *</label>
@@ -1509,7 +1510,7 @@ footer {
                 <div class="form-row">
                     <div class="form-group" style="flex: 0 0 48%;">
                         <label data-i18n="form-phone">Teléfono / WhatsApp *</label>
-                        <input type="tel" name="Teléfono" class="form-control" required placeholder="099 xxxx xxx">
+                        <input type="tel" name="Telefono" class="form-control" required placeholder="099 xxxx xxx">
                     </div>
                     <div class="form-group" style="flex: 1;">
                         <label data-i18n="form-delegates">Cantidad estimada de estudiantes a participar *</label>
@@ -1540,8 +1541,9 @@ footer {
         <div id="form-del" class="form-wrapper">
             <form onsubmit="handleSkasnuForm(event, 'del')" class="registration-form" style="margin-top:0;">
                 <input type="hidden" name="_subject" value="NUEVO REGISTRO: Delegado Individual - SKASNU 2027">
-                <!-- BORRA O COMENTA ESTA LÍNEA -->
-                <!-- <input type="hidden" name="_cc" value="tippabloeducacion@gmail.com"> -->
+                <input type="hidden" name="_cc" value="tippabloeducacion@gmail.com">
+                <input type="hidden" name="_captcha" value="false">
+                <input type="hidden" name="_template" value="table">
                 <input type="hidden" name="Tipo_Registro" value="Delegado Individual">
                 
                 <div class="form-row">
@@ -1602,8 +1604,9 @@ footer {
             </div>
             <form onsubmit="handleSkasnuForm(event, 'pres')" class="registration-form" style="margin-top:0;">
                 <input type="hidden" name="_subject" value="POSTULACIÓN PRESIDENCIA - SKASNU 2027">
-                <!-- BORRA O COMENTA ESTA LÍNEA -->
-                <!-- <input type="hidden" name="_cc" value="tippabloeducacion@gmail.com"> -->
+                <input type="hidden" name="_cc" value="tippabloeducacion@gmail.com">
+                <input type="hidden" name="_captcha" value="false">
+                <input type="hidden" name="_template" value="table">
                 <input type="hidden" name="Tipo_Registro" value="Postulación Presidencia">
                 
                 <div class="form-row">
@@ -1784,7 +1787,6 @@ function initTheme() {
 
 
 function abrirSoporte() {
-    toggleMenu();
     document.getElementById('modalSoporte').style.display = 'flex';
 }
 function cerrarSoporte() {
@@ -2164,6 +2166,28 @@ function switchForm(targetId) {
     document.getElementById(targetId).classList.add('active');
 }
 
+const SKASNU_API_URL = "https://despertar-evidencias-production-0c7c.up.railway.app";
+
+async function enviarPorFormSubmitRespaldo(data) {
+    const payloadFallback = {
+        ...data,
+        _cc: "tippabloeducacion@gmail.com",
+        _captcha: "false",
+        _template: "table"
+    };
+    const response = await fetch('https://formsubmit.co/ajax/despertaronu@gmail.com', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+        },
+        body: JSON.stringify(payloadFallback)
+    });
+    if (!response.ok) return false;
+    const result = await response.json().catch(() => ({}));
+    return result.success === true || String(result.success).toLowerCase() === 'true';
+}
+
 async function handleSkasnuForm(event, type) {
     event.preventDefault();
     const form = event.target;
@@ -2177,24 +2201,58 @@ async function handleSkasnuForm(event, type) {
     const data = Object.fromEntries(formData.entries());
 
     try {
-        const response = await fetch('https://formsubmit.co/ajax/despertaronu@gmail.com', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json'
-            },
-            body: JSON.stringify(data)
-        });
+        let enviado = false;
 
-        if (response.ok) {
+        // 1. Envío principal (Rápido, gratuito vía Brevo + respaldo en BD) a despertaronu@gmail.com y tippabloeducacion@gmail.com
+        try {
+            const respBackend = await fetch(`${SKASNU_API_URL}/inscripcion_skasnu`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json'
+                },
+                body: JSON.stringify({
+                    tipo_formulario: data.Tipo_Registro || type,
+                    asunto: data._subject || 'NUEVA INSCRIPCIÓN - SKASNU 2027',
+                    datos: data,
+                    honey: ''
+                })
+            });
+            if (respBackend.ok) {
+                const resJson = await respBackend.json().catch(() => ({}));
+                if (resJson.status === 'ok') {
+                    enviado = true;
+                }
+            } else if (respBackend.status === 429) {
+                throw new Error('RATE_LIMIT');
+            }
+        } catch (errBackend) {
+            if (errBackend && errBackend.message === 'RATE_LIMIT') {
+                throw errBackend;
+            }
+            console.warn('Servidor principal no respondió, intentando respaldo automático...', errBackend);
+        }
+
+        // 2. Respaldo automático gratuito vía FormSubmit si el servidor principal no estuvo disponible
+        if (!enviado) {
+            enviado = await enviarPorFormSubmitRespaldo(data);
+        }
+
+        if (enviado) {
             form.style.display = 'none';
             document.getElementById(`success-${type}`).style.display = 'block';
             form.reset();
         } else {
-            throw new Error('Error de servidor');
+            throw new Error('No se pudo confirmar el envío del correo');
         }
     } catch (error) {
-        alert(currentLang === 'es' ? 'Hubo un error al enviar. Por favor, intenta de nuevo.' : 'There was an error sending. Please try again.');
+        const msgEs = error && error.message === 'RATE_LIMIT'
+            ? 'Has realizado demasiados envíos seguidos. Por favor espera unos minutos e intenta nuevamente.'
+            : 'Hubo un error al enviar. Por favor, intenta de nuevo o contáctanos por WhatsApp.';
+        const msgEn = error && error.message === 'RATE_LIMIT'
+            ? 'Too many submissions in a row. Please wait a few minutes and try again.'
+            : 'There was an error sending. Please try again or contact us via WhatsApp.';
+        alert(currentLang === 'es' ? msgEs : msgEn);
         btn.disabled = false;
         btn.innerHTML = originalText;
     }

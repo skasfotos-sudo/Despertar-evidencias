@@ -400,14 +400,31 @@ def firmar_fila_usuario(row: dict) -> dict:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
-def enviar_correo_real(destinatario: str, asunto: str, mensaje: str, html_mode: bool = False) -> bool:
+def enviar_correo_real(
+    destinatario,
+    asunto: str,
+    mensaje: str,
+    html_mode: bool = False,
+    reply_to: Optional[str] = None,
+    sender_name: str = "Soporte U.E. Despertar"
+) -> bool:
     """
-    Envía correos utilizando la API HTTP v3 de Brevo (Puerto 443 HTTPS).
+    Envía correos utilizando la API HTTP v3 de Brevo (Puerto 443 HTTPS, plan gratuito 300/día).
+    Acepta un correo (str) o varios destinatarios (list[str]).
     """
     try:
         brevo_api_key = os.environ.get("BREVO_API_KEY")
         if not brevo_api_key:
             print("❌ No se encontró la variable BREVO_API_KEY en el servidor.")
+            return False
+
+        if isinstance(destinatario, str):
+            destinatarios = [e.strip() for e in destinatario.split(",") if e.strip() and "@" in e]
+        else:
+            destinatarios = [str(e).strip() for e in destinatario if str(e).strip() and "@" in str(e)]
+
+        if not destinatarios:
+            print("❌ No hay destinatarios válidos para enviar correo.")
             return False
 
         url = "https://api.brevo.com/v3/smtp/email"
@@ -419,19 +436,21 @@ def enviar_correo_real(destinatario: str, asunto: str, mensaje: str, html_mode: 
         remitente_email = os.environ.get("BREVO_SENDER", "skasfotos@gmail.com")
         payload = {
             "sender": {
-                "name": "Soporte U.E. Despertar",
+                "name": sender_name,
                 "email": remitente_email
             },
-            "to": [{"email": destinatario}],
+            "to": [{"email": email_dest} for email_dest in destinatarios],
             "subject": asunto,
             "htmlContent" if html_mode else "textContent": mensaje
         }
+        if reply_to and "@" in reply_to:
+            payload["replyTo"] = {"email": reply_to.strip()}
 
         data = json.dumps(payload).encode('utf-8')
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=15) as response:
             if response.status in [200, 201, 202]:
-                print(f"✅ Correo enviado exitosamente vía Brevo a {destinatario}")
+                print(f"✅ Correo enviado exitosamente vía Brevo a {', '.join(destinatarios)}")
                 return True
     except Exception as e:
         print(f"❌ Excepción crítica al enviar correo por Brevo: {e}")
@@ -3591,6 +3610,139 @@ async def agregar_foto_referencia(
             conn.close()
         if temp_dir and os.path.exists(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+class SkasnuInscripcionRequest(BaseModel):
+    tipo_formulario: str
+    asunto: Optional[str] = None
+    datos: dict
+    honey: Optional[str] = None
+
+@app.post("/inscripcion_skasnu")
+async def inscripcion_skasnu(request: Request, payload: SkasnuInscripcionRequest):
+    """
+    Recibe inscripciones públicas de SKASNU, las guarda como respaldo en Supabase
+    y las envía de forma gratuita e inmediata vía Brevo a los correos registrados.
+    """
+    ip_cliente = obtener_ip_cliente(request)
+    rate_limiter.check(f"skasnu_ip:{ip_cliente}", limit=5, window_seconds=600)
+
+    # Honeypot anti-bots: si un bot llena el campo oculto, ignoramos silenciosamente
+    if payload.honey and payload.honey.strip():
+        return JSONResponse({"status": "ok", "mensaje": "Solicitud recibida."})
+
+    if not isinstance(payload.datos, dict) or not payload.datos:
+        raise HTTPException(status_code=400, detail="Datos de inscripción vacíos.")
+    if len(payload.datos) > 25:
+        raise HTTPException(status_code=400, detail="Demasiados campos enviados.")
+
+    tipo_limpio = (payload.tipo_formulario or "SKASNU").strip()[:60]
+    asunto_limpio = (payload.asunto or f"NUEVA INSCRIPCIÓN SKASNU 2027 ({tipo_limpio})").strip()[:160]
+
+    # Limpiar y validar campos
+    campos_limpios = {}
+    correo_solicitante = None
+    for k, v in payload.datos.items():
+        clave = str(k).strip()[:60]
+        if clave.startswith("_"):
+            continue
+        valor = str(v if v is not None else "").strip()[:2000]
+        if not valor:
+            continue
+        campos_limpios[clave] = valor
+        if ("correo" in clave.lower() or "email" in clave.lower()) and "@" in valor:
+            correo_solicitante = valor
+
+    if not campos_limpios:
+        raise HTTPException(status_code=400, detail="Completa los campos del formulario.")
+
+    # 1. Guardar respaldo en Supabase para que nunca se pierda una inscripción
+    conn = None
+    try:
+        conn = get_db_connection()
+        if conn:
+            c = conn.cursor()
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS Inscripciones_SKASNU (
+                    id SERIAL PRIMARY KEY,
+                    Tipo TEXT NOT NULL,
+                    Correo_Solicitante TEXT,
+                    Datos_JSON TEXT NOT NULL,
+                    IP TEXT,
+                    Fecha TIMESTAMP DEFAULT NOW()
+                )
+            """)
+            c.execute(
+                """
+                INSERT INTO Inscripciones_SKASNU (Tipo, Correo_Solicitante, Datos_JSON, IP, Fecha)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (tipo_limpio, correo_solicitante or "", json.dumps(campos_limpios, ensure_ascii=False), ip_cliente, ahora_ecuador())
+            )
+            conn.commit()
+    except Exception as e_db:
+        print(f"⚠️ No se pudo guardar respaldo BD de SKASNU (se continúa con correo): {e_db}")
+    finally:
+        if conn:
+            conn.close()
+
+    # 2. Construir correo HTML limpio y seguro (escapado contra XSS/HTML injection)
+    filas_html = []
+    for k, v in campos_limpios.items():
+        etiqueta = html.escape(k.replace("_", " "))
+        contenido = html.escape(v).replace("\n", "<br>")
+        filas_html.append(
+            f"<tr>"
+            f"<td style='padding:10px 14px; border:1px solid #e5e7eb; background:#f8f9fa; font-weight:600; color:#374151; width:35%;'>{etiqueta}</td>"
+            f"<td style='padding:10px 14px; border:1px solid #e5e7eb; color:#111827;'>{contenido}</td>"
+            f"</tr>"
+        )
+
+    fecha_ec = ahora_ecuador().strftime("%d/%m/%Y %H:%M")
+    cuerpo_html = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 650px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 12px; overflow: hidden;">
+        <div style="background: linear-gradient(135deg, #6A0DAD, #4a0072); padding: 22px; text-align: center; color: white;">
+            <h2 style="margin: 0; font-size: 20px;">SKASNU 2027 — Nueva Inscripción</h2>
+            <p style="margin: 6px 0 0 0; font-size: 13px; opacity: 0.9;">{html.escape(asunto_limpio)}</p>
+        </div>
+        <div style="padding: 24px; background: #ffffff;">
+            <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                {''.join(filas_html)}
+            </table>
+            <p style="margin-top: 18px; font-size: 12px; color: #6b7280;">
+                Recibido el {fecha_ec} (hora Ecuador) desde el portal oficial de la Unidad Educativa Particular Despertar.
+                {"Puedes responder directamente a este correo para contactar al solicitante." if correo_solicitante else ""}
+            </p>
+        </div>
+    </div>
+    """
+
+    # 3. Enviar a TODOS los correos registrados para SKASNU vía Brevo (100% gratis)
+    destinatarios_str = os.environ.get(
+        "SKASNU_RECIPIENTS",
+        "despertaronu@gmail.com,tippabloeducacion@gmail.com"
+    )
+    destinatarios = [e.strip() for e in destinatarios_str.split(",") if e.strip() and "@" in e]
+
+    enviado = enviar_correo_real(
+        destinatario=destinatarios,
+        asunto=asunto_limpio,
+        mensaje=cuerpo_html,
+        html_mode=True,
+        reply_to=correo_solicitante,
+        sender_name="SKASNU 2027 - U.E. Despertar"
+    )
+
+    if enviado:
+        return JSONResponse({
+            "status": "ok",
+            "mensaje": "Inscripción enviada correctamente."
+        })
+
+    # Si Brevo no está configurado o falló, devolvemos 502 para que SKASNU.html active el respaldo automático
+    return JSONResponse(
+        status_code=502,
+        content={"status": "error", "mensaje": "Servicio principal de correo temporalmente no disponible."}
+    )
 
 if __name__ == "__main__":
     import uvicorn
