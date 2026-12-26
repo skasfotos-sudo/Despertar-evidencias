@@ -12,4 +12,5 @@ pillow-avif-plugin
 psycopg2-binary
 passlib
 bcrypt==4.0.1
-# Forzar reconstruccion del servidor 002
+PyJWT==2.10.1
+# Forzar reconstruccion del servidor 003

@@ -1,39 +1,275 @@
 import shutil
 import os
+import re
+import hmac
+import html
+import time
+import uuid
+import secrets
+import threading
 import logging
 import datetime
 import zipfile
 import hashlib
 import boto3
-import cv2 
+import cv2
 import numpy as np
-import tempfile 
+import tempfile
 import smtplib
 import pytz
 import json
 import io
 import difflib
+import urllib.request
+from urllib.parse import urlparse, unquote
+from collections import defaultdict
 import psycopg2
 from psycopg2.extras import RealDictCursor
+import jwt
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Optional, List
-from fastapi import FastAPI, UploadFile, Form, HTTPException, BackgroundTasks, Request, File
+from fastapi import FastAPI, UploadFile, Form, HTTPException, BackgroundTasks, Request, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from passlib.context import CryptContext
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from botocore.config import Config
 from pydantic import BaseModel
 from fastapi.encoders import jsonable_encoder
-CLAVE_SUPREMA = "Despertar2026"
+
+# --- SEGURIDAD: CLAVE SUPREMA Y JWT ---
+CLAVE_SUPREMA = os.environ.get("CLAVE_SUPREMA", "Despertar2026").strip()
+_jwt_env = os.environ.get("JWT_SECRET_KEY", "").strip()
+if _jwt_env:
+    JWT_SECRET_KEY = _jwt_env
+else:
+    JWT_SECRET_KEY = secrets.token_urlsafe(64)
+    print("⚠️ JWT_SECRET_KEY no está definida en el entorno; usando clave efímera para esta ejecución.")
+
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", "480"))
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-def get_password_hash(password):
+def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
-def verify_password(plain_password, hashed_password):
-    return pwd_context.verify(plain_password, hashed_password)
+def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
+    if not plain_password or not hashed_password:
+        return False
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except Exception:
+        return False
+
+def verificar_clave_suprema(clave_ingresada: Optional[str]) -> bool:
+    """Compara la Clave Suprema en tiempo constante; falla cerrado si no está configurada."""
+    if not CLAVE_SUPREMA or not clave_ingresada:
+        return False
+    return hmac.compare_digest(clave_ingresada.strip(), CLAVE_SUPREMA)
+
+# --- RATE LIMITER EN MEMORIA (CONTRA FUERZA BRUTA Y SPAM) ---
+class SlidingWindowRateLimiter:
+    def __init__(self):
+        self._hits = defaultdict(list)
+        self._lock = threading.Lock()
+
+    def check(self, key: str, limit: int, window_seconds: int):
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            recent = [t for t in self._hits[key] if t > cutoff]
+            if len(recent) >= limit:
+                self._hits[key] = recent
+                raise HTTPException(
+                    status_code=429,
+                    detail="Demasiados intentos. Por favor, espera unos minutos antes de intentarlo nuevamente."
+                )
+            recent.append(now)
+            self._hits[key] = recent
+
+    def reset(self):
+        with self._lock:
+            self._hits.clear()
+
+rate_limiter = SlidingWindowRateLimiter()
+
+def obtener_ip_cliente(request: Optional[Request]) -> str:
+    if not request:
+        return "unknown"
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+# --- AUTENTICACIÓN Y AUTORIZACIÓN JWT ---
+security_scheme = HTTPBearer(auto_error=False)
+
+def crear_access_token(cedula: str, tipo: int, nombre: str) -> str:
+    ahora_utc = datetime.datetime.now(datetime.timezone.utc)
+    payload = {
+        "sub": str(cedula),
+        "tipo": int(tipo),
+        "nombre": nombre,
+        "iat": int(ahora_utc.timestamp()),
+        "exp": int((ahora_utc + datetime.timedelta(minutes=JWT_EXPIRE_MINUTES)).timestamp()),
+    }
+    return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+def _resolver_usuario_desde_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Sesión expirada. Inicia sesión nuevamente.")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Token de sesión inválido.")
+
+    cedula = str(payload.get("sub", "")).strip()
+    if not cedula:
+        raise HTTPException(status_code=401, detail="Token sin identificador de usuario.")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        if not conn:
+            raise HTTPException(status_code=503, detail="Servicio de base de datos no disponible.")
+        c = conn.cursor(cursor_factory=RealDictCursor)
+        c.execute("SELECT ID, Nombre, Apellido, CI, Tipo, Activo, Email, Foto FROM Usuarios WHERE CI = %s", (cedula,))
+        u = c.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+    if not u:
+        raise HTTPException(status_code=401, detail="Usuario no encontrado o eliminado.")
+
+    activo = u.get("Activo") if u.get("Activo") is not None else u.get("activo")
+    if activo is None or int(activo) == 0:
+        raise HTTPException(status_code=401, detail="Cuenta desactivada. Acceso denegado.")
+
+    tipo_db = u.get("Tipo") if u.get("Tipo") is not None else u.get("tipo")
+    nombre = u.get("Nombre") or u.get("nombre") or ""
+    apellido = u.get("Apellido") or u.get("apellido") or ""
+    return {
+        "id": u.get("ID") or u.get("id"),
+        "cedula": str(u.get("CI") or u.get("ci") or cedula),
+        "tipo": int(tipo_db) if tipo_db is not None else 1,
+        "nombre": nombre,
+        "apellido": apellido,
+        "nombre_completo": f"{nombre} {apellido}".strip(),
+        "email": u.get("Email") or u.get("email") or "",
+        "foto": u.get("Foto") or u.get("foto") or "",
+    }
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme)
+) -> dict:
+    if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        raise HTTPException(status_code=401, detail="Autenticación requerida.")
+    return _resolver_usuario_desde_token(credentials.credentials)
+
+def get_optional_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme)
+) -> Optional[dict]:
+    if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        return None
+    return _resolver_usuario_desde_token(credentials.credentials)
+
+def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
+    if int(current_user.get("tipo", 1)) != 0:
+        raise HTTPException(status_code=403, detail="Acceso denegado: se requieren permisos de administrador.")
+    return current_user
+
+# --- VALIDACIÓN SEGURA DE ARCHIVOS SUBIDOS ---
+ALLOWED_IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.avif'}
+ALLOWED_VIDEO_EXTS = {'.mp4', '.avi', '.mov', '.mkv', '.webm'}
+ALLOWED_DOC_EXTS = {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx'}
+ALLOWED_EVIDENCE_EXTS = ALLOWED_IMAGE_EXTS | ALLOWED_VIDEO_EXTS | ALLOWED_DOC_EXTS
+MAX_IMAGE_BYTES = 10 * 1024 * 1024      # 10 MB
+MAX_EVIDENCE_BYTES = 100 * 1024 * 1024  # 100 MB
+
+def sanitizar_nombre_archivo(filename: Optional[str], fallback: str = "archivo") -> str:
+    raw = (filename or "").replace("\\", "/")
+    if ".." in raw or "\x00" in raw:
+        raise HTTPException(status_code=400, detail="Nombre de archivo no permitido.")
+    base = os.path.basename(raw).strip()
+    limpio = re.sub(r'[^\w\.\-]', '_', base)
+    limpio = limpio.lstrip(".")
+    if not limpio:
+        limpio = fallback
+    return limpio[:150]
+
+def guardar_upload_seguro(
+    upload_file: UploadFile,
+    temp_dir: str,
+    allowed_exts: set,
+    max_bytes: int,
+    solo_imagen: bool = False
+) -> tuple:
+    nombre_limpio = sanitizar_nombre_archivo(upload_file.filename)
+    ext = os.path.splitext(nombre_limpio)[1].lower()
+    if ext not in allowed_exts:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Tipo de archivo no permitido ({ext or 'sin extensión'})."
+        )
+
+    # Prefijo único para evitar colisiones y cualquier intento de path traversal
+    nombre_unico = f"{uuid.uuid4().hex[:10]}_{nombre_limpio}"
+    destino = os.path.join(temp_dir, nombre_unico)
+    if not os.path.realpath(destino).startswith(os.path.realpath(temp_dir) + os.sep):
+        raise HTTPException(status_code=400, detail="Ruta de archivo inválida.")
+
+    total_bytes = 0
+    try:
+        with open(destino, "wb") as f:
+            while True:
+                chunk = upload_file.file.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"El archivo excede el límite máximo permitido ({max_bytes // (1024 * 1024)} MB)."
+                    )
+                f.write(chunk)
+    except HTTPException:
+        if os.path.exists(destino):
+            os.remove(destino)
+        raise
+
+    if total_bytes == 0:
+        if os.path.exists(destino):
+            os.remove(destino)
+        raise HTTPException(status_code=400, detail="El archivo subido está vacío.")
+
+    # Validación básica de firma real (magic bytes)
+    if solo_imagen or ext in ALLOWED_IMAGE_EXTS:
+        imagen_valida = False
+        try:
+            from PIL import Image
+            with Image.open(destino) as pil_img:
+                pil_img.verify()
+            imagen_valida = True
+        except Exception:
+            img_cv = cv2.imread(destino)
+            if img_cv is not None:
+                imagen_valida = True
+        if not imagen_valida:
+            if os.path.exists(destino):
+                os.remove(destino)
+            raise HTTPException(status_code=400, detail="El archivo no es una imagen válida.")
+    elif ext == ".pdf":
+        with open(destino, "rb") as f:
+            header = f.read(5)
+        if header != b"%PDF-":
+            if os.path.exists(destino):
+                os.remove(destino)
+            raise HTTPException(status_code=400, detail="El archivo PDF está dañado o no es válido.")
+
+    return destino, nombre_limpio
 
 # --- 0. CONFIGURACIÓN DE ZONA HORARIA ECUADOR ---
 ECUADOR_TZ = pytz.timezone('America/Guayaquil')  # UTC-5
@@ -53,23 +289,17 @@ def crear_coleccion_rekognition():
         print(f"✅ Colección {COLLECTION_ID} creada")
     except Exception as e:
         print(f"⚠️ Error con Rekognition: {e}")
-# --- CONFIGURACIÓN DE CORREO ---
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 465  # <--- Asegúrate de que sea 465
-SMTP_EMAIL = "skasfotos@gmail.com"
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD")
 
-# --- 1. CONFIGURACIÓN Y CREDENCIALES AWS/B2 ---
+# --- 1. CONFIGURACIÓN Y CREDENCIALES AWS/B2 (SOLO VARIABLES DE ENTORNO) ---
 AWS_ACCESS_KEY = os.environ.get("AWS_ACCESS_KEY")
 AWS_SECRET_KEY = os.environ.get("AWS_SECRET_KEY")
-AWS_REGION = "us-east-1"
-COLLECTION_ID = "estudiantes_db"
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+COLLECTION_ID = os.environ.get("REKOGNITION_COLLECTION_ID", "estudiantes_db")
 
-# Inicialización condicional de AWS Rekognition
 try:
     if AWS_ACCESS_KEY and AWS_SECRET_KEY:
-        rekog = boto3.client('rekognition', region_name=AWS_REGION, 
-                           aws_access_key_id=AWS_ACCESS_KEY, 
+        rekog = boto3.client('rekognition', region_name=AWS_REGION,
+                           aws_access_key_id=AWS_ACCESS_KEY,
                            aws_secret_access_key=AWS_SECRET_KEY)
         print("✅ AWS Rekognition inicializado")
     else:
@@ -79,80 +309,132 @@ except Exception as e:
     rekog = None
     print(f"⚠️ Error inicializando AWS Rekognition: {e}")
 
-# Configuración Backblaze B2 - usando variables de entorno (más seguro)
-ENDPOINT_B2 = "https://s3.us-east-005.backblazeb2.com"
+# Configuración Backblaze B2 (usa variables de entorno si existen, con respaldo actual)
+ENDPOINT_B2 = os.environ.get("B2_ENDPOINT", "https://s3.us-east-005.backblazeb2.com")
 KEY_ID_B2 = os.environ.get("B2_KEY_ID", "005ae1e673cca820000000001")
 APP_KEY_B2 = os.environ.get("B2_APP_KEY", "K005fAg5b+1v7qfwwfndGTvQsoS86Ms")
-BUCKET_NAME = "despertar-evidencias-2026"  # <--- TU BUCKET REAL
+BUCKET_NAME = os.environ.get("B2_BUCKET_NAME", "despertar-evidencias-2026")
+B2_PUBLIC_ACL = os.environ.get("B2_PUBLIC_ACL", "false").lower() == "true"
+B2_PRESIGNED_EXPIRES = int(os.environ.get("B2_PRESIGNED_EXPIRES", "900"))
 
 try:
-    my_config = Config(signature_version='s3v4', region_name='us-east-005')
-    s3_client = boto3.client('s3', 
-                            endpoint_url=ENDPOINT_B2,
-                            aws_access_key_id=KEY_ID_B2,
-                            aws_secret_access_key=APP_KEY_B2,
-                            config=my_config)
-    print("✅ Cliente S3 (Backblaze) inicializado")
+    if KEY_ID_B2 and APP_KEY_B2:
+        my_config = Config(signature_version='s3v4', region_name='us-east-005')
+        s3_client = boto3.client('s3',
+                                endpoint_url=ENDPOINT_B2,
+                                aws_access_key_id=KEY_ID_B2,
+                                aws_secret_access_key=APP_KEY_B2,
+                                config=my_config)
+        print("✅ Cliente S3 (Backblaze) inicializado")
+    else:
+        s3_client = None
+        print("⚠️ Cliente S3 no disponible (faltan B2_KEY_ID / B2_APP_KEY en el entorno)")
 except Exception as e:
     s3_client = None
     print(f"⚠️ Cliente S3 no disponible: {e}")
 
+def subir_archivo_b2(local_path: str, nombre_nube: str) -> str:
+    if not s3_client:
+        raise HTTPException(status_code=503, detail="Almacenamiento en nube no disponible.")
+    extra_args = {'ACL': 'public-read'} if B2_PUBLIC_ACL else None
+    if extra_args:
+        s3_client.upload_file(local_path, BUCKET_NAME, nombre_nube, ExtraArgs=extra_args)
+    else:
+        s3_client.upload_file(local_path, BUCKET_NAME, nombre_nube)
+    return f"https://{BUCKET_NAME}.s3.us-east-005.backblazeb2.com/{nombre_nube}"
+
+def extraer_key_b2(url: Optional[str]) -> Optional[str]:
+    """Extrae la clave S3 tanto para URLs virtual-hosted como para /file/{bucket}/."""
+    if not url or "backblazeb2.com" not in url:
+        return None
+    sin_query = url.split("?", 1)[0]
+    if f"/file/{BUCKET_NAME}/" in sin_query:
+        return unquote(sin_query.split(f"/file/{BUCKET_NAME}/", 1)[1]).lstrip("/")
+    parsed = urlparse(sin_query)
+    key = unquote(parsed.path).lstrip("/")
+    if key.startswith(f"{BUCKET_NAME}/"):
+        key = key[len(BUCKET_NAME) + 1:]
+    return key or None
+
+def normalizar_url_b2(url: str) -> str:
+    """Elimina parámetros de firma temporal al guardar una URL B2 en la base de datos."""
+    if not url:
+        return ""
+    if "backblazeb2.com" in url:
+        return url.split("?", 1)[0]
+    return url
+
+def firmar_url_b2(url: Optional[str]) -> str:
+    """Genera una URL prefirmada temporal para recursos en Backblaze B2 (soporta bucket privado)."""
+    if not url:
+        return ""
+    if not s3_client or "backblazeb2.com" not in url:
+        return url
+    key = extraer_key_b2(url)
+    if not key:
+        return url
+    try:
+        return s3_client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": BUCKET_NAME, "Key": key},
+            ExpiresIn=B2_PRESIGNED_EXPIRES,
+        )
+    except Exception:
+        return url
+
+def firmar_fila_evidencia(row: dict) -> dict:
+    item = dict(row)
+    for k in ("Url_Archivo", "url_archivo", "Evidencia_Reportada_Url", "evidencia_reportada_url"):
+        if item.get(k):
+            item[k] = firmar_url_b2(item[k])
+    return item
+
+def firmar_fila_usuario(row: dict) -> dict:
+    item = dict(row)
+    for k in ("Foto", "foto", "Url_Foto", "url_foto"):
+        if item.get(k):
+            item[k] = firmar_url_b2(item[k])
+    return item
+
 # Logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
-# Silenciar el "Spam" de las peticiones GET automáticas de Uvicorn
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
-import urllib.request
-import json
-import os
-
-def enviar_correo_real(destinatario: str, asunto: str, mensaje: str, html: bool = False) -> bool:
+def enviar_correo_real(destinatario: str, asunto: str, mensaje: str, html_mode: bool = False) -> bool:
     """
     Envía correos utilizando la API HTTP v3 de Brevo (Puerto 443 HTTPS).
-    Bypasea por completo el bloqueo SMTP de Railway de forma totalmente gratuita.
     """
     try:
         brevo_api_key = os.environ.get("BREVO_API_KEY")
-        
         if not brevo_api_key:
             print("❌ No se encontró la variable BREVO_API_KEY en el servidor.")
             return False
 
-        # Endpoint oficial de Brevo v3 para envío de correos
         url = "https://api.brevo.com/v3/smtp/email"
-        
         headers = {
             "accept": "application/json",
             "api-key": brevo_api_key,
             "content-type": "application/json"
         }
-        
-        # El remitente debe ser el correo verificado en tu cuenta de Brevo
         remitente_email = os.environ.get("BREVO_SENDER", "skasfotos@gmail.com")
-        
         payload = {
             "sender": {
                 "name": "Soporte U.E. Despertar",
                 "email": remitente_email
             },
-            "to": [
-                {"email": destinatario}
-            ],
+            "to": [{"email": destinatario}],
             "subject": asunto,
-            "htmlContent" if html else "textContent": mensaje
+            "htmlContent" if html_mode else "textContent": mensaje
         }
 
         data = json.dumps(payload).encode('utf-8')
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=15) as response:
             if response.status in [200, 201, 202]:
                 print(f"✅ Correo enviado exitosamente vía Brevo a {destinatario}")
                 return True
-                
     except Exception as e:
         print(f"❌ Excepción crítica al enviar correo por Brevo: {e}")
-        
     return False
 
 # --- LÓGICA DE VOLUMEN PERSISTENTE ---
@@ -160,7 +442,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILENAME = "Bases_de_datos.db"
 VOLUMEN_PATH = "/app/datos_persistentes"
 
-# Determinar ruta final de la base de datos
 if os.path.exists(VOLUMEN_PATH):
     db_en_volumen = os.path.join(VOLUMEN_PATH, DB_FILENAME)
     if not os.path.exists(db_en_volumen):
@@ -172,12 +453,20 @@ if os.path.exists(VOLUMEN_PATH):
 else:
     DB_NAME = os.path.join(BASE_DIR, DB_FILENAME)
 
-print(f"📁 Ruta base de datos: {DB_NAME}")
-
 def get_db_connection():
     try:
-        import os
-        # Añadimos parámetros avanzados para evitar que Supabase cierre las conexiones silenciosamente (Error SSL)
+        db_url = os.environ.get("DATABASE_URL")
+        if db_url:
+            conn = psycopg2.connect(
+                db_url,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5
+            )
+            conn.cursor_factory = RealDictCursor
+            return conn
+
         conn = psycopg2.connect(
             host=os.environ.get("SUPABASE_HOST", "aws-1-us-east-1.pooler.supabase.com"),
             port=int(os.environ.get("SUPABASE_PORT", "6543")),
@@ -194,14 +483,15 @@ def get_db_connection():
     except Exception as e:
         print(f"❌ Error conectando a Supabase: {e}")
         return None
-    
+
 # --- FUNCIONES DE MANTENIMIENTO ---
 def optimizar_sistema_db():
     """Ejecuta mantenimiento VACUUM en Supabase"""
     try:
         conn = get_db_connection()
-        # En Postgres, VACUUM no puede ejecutarse dentro de una transacción
-        conn.autocommit = True 
+        if not conn:
+            return False
+        conn.autocommit = True
         with conn.cursor() as c:
             c.execute("VACUUM")
             c.execute("ANALYZE")
@@ -215,23 +505,23 @@ def optimizar_sistema_db():
 class EstadoUsuarioRequest(BaseModel):
     cedula: str
     activo: int
-    clave_maestra: Optional[str] = None # <--- ESTO ES LO QUE TE FALTA
+    clave_maestra: Optional[str] = None
 
 class BackupRequest(BaseModel):
     tipo: str = "completo"
 
-# --- 2. INICIALIZACIÓN DE BASE DE DATOS - MEJORADA ---
-# --- INICIALIZACIÓN DE TABLAS ---
+# --- 2. INICIALIZACIÓN DE BASE DE DATOS ---
 def init_db_completa():
     print("🔄 Iniciando configuración de base de datos en Supabase...")
+    conn = None
     try:
         conn = get_db_connection()
         if not conn:
             print("❌ No hay conexión a BD, abortando init.")
             return
-            
+
         c = conn.cursor()
-        
+
         # 1. Tabla Usuarios
         c.execute('''CREATE TABLE IF NOT EXISTS Usuarios (
             ID SERIAL PRIMARY KEY,
@@ -248,9 +538,10 @@ def init_db_completa():
             Face_Encoding TEXT,
             Fecha_Registro TIMESTAMP DEFAULT NOW(),
             Email TEXT,
-            Telefono TEXT
+            Telefono TEXT,
+            Tema INTEGER DEFAULT 0
         )''')
-        
+
         # 2. Tabla Evidencias
         c.execute('''CREATE TABLE IF NOT EXISTS Evidencias (
             id SERIAL PRIMARY KEY,
@@ -277,9 +568,10 @@ def init_db_completa():
             Respuesta TEXT,
             Fecha TIMESTAMP DEFAULT NOW(),
             Estado TEXT DEFAULT 'PENDIENTE',
-            Fecha_Resolucion TIMESTAMP NULL
+            Fecha_Resolucion TIMESTAMP NULL,
+            Fecha_Visto TIMESTAMP NULL
         )''')
-        
+
         # 4. Tabla Auditoria
         c.execute('''CREATE TABLE IF NOT EXISTS Auditoria (
             id SERIAL PRIMARY KEY,
@@ -289,7 +581,7 @@ def init_db_completa():
             Usuario TEXT,
             Fecha TIMESTAMP DEFAULT NOW()
         )''')
-        
+
         # 5. Tabla Métricas
         c.execute('''CREATE TABLE IF NOT EXISTS Metricas_Sistema (
             id SERIAL PRIMARY KEY,
@@ -299,30 +591,37 @@ def init_db_completa():
             Solicitudes_Pendientes INTEGER DEFAULT 0,
             Almacenamiento_MB REAL DEFAULT 0
         )''')
-        
-        # Crear Admin
+
+        # Crear Admin inicial SOLO si no existe ninguno Y se proporcionó INIT_ADMIN_PASSWORD en entorno
         c.execute("SELECT CI FROM Usuarios WHERE Tipo=0")
         if not c.fetchone():
-            c.execute("INSERT INTO Usuarios (Nombre, Apellido, CI, Password, Tipo, Activo) VALUES (%s,%s,%s,%s,%s,%s)", 
-          ('Admin', 'Sistema', '9999999999', get_password_hash('admin123'), 0, 1))
-            print("✅ Usuario admin creado en Supabase")
+            init_admin_pass = os.environ.get("INIT_ADMIN_PASSWORD", "").strip()
+            init_admin_ci = os.environ.get("INIT_ADMIN_CI", "9999999999").strip()
+            if len(init_admin_pass) >= 10:
+                c.execute(
+                    "INSERT INTO Usuarios (Nombre, Apellido, CI, Password, Tipo, Activo) VALUES (%s,%s,%s,%s,%s,%s)",
+                    ('Admin', 'Sistema', init_admin_ci, get_password_hash(init_admin_pass), 0, 1)
+                )
+                print("✅ Usuario admin inicial creado desde variable de entorno")
+            else:
+                print("⚠️ No existe Admin en BD. Define INIT_ADMIN_PASSWORD (>=10 caracteres) para crear el inicial.")
 
-        # Crear Bandeja Recuperados
+        # Crear Bandeja Recuperados INACTIVA y con hash aleatorio inutilizable
         c.execute("SELECT CI FROM Usuarios WHERE CI='9999999990'")
         if not c.fetchone():
-            c.execute("INSERT INTO Usuarios (Nombre, Apellido, CI, Password, Tipo, Activo, Foto) VALUES (%s,%s,%s,%s,%s,%s,%s)", 
-                     ('Bandeja', 'Recuperados', '9999999990', '123456', 1, 1, ''))
-            print("✅ Bandeja de Recuperados creada")
-        
+            c.execute(
+                "INSERT INTO Usuarios (Nombre, Apellido, CI, Password, Tipo, Activo, Foto) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                ('Bandeja', 'Recuperados', '9999999990', get_password_hash(secrets.token_urlsafe(32)), 1, 0, '')
+            )
+            print("✅ Bandeja de Recuperados creada (cuenta desactivada para login)")
+
         conn.commit()
-        conn.close()
         print("✅ Base de datos Supabase inicializada correctamente.")
-        
     except Exception as e:
         print(f"❌ Error inicializando Supabase: {e}")
-
-# EJECUTAR INICIALIZACIÓN (¡Ahora sí, al final de las definiciones!)
-init_db_completa()
+    finally:
+        if conn:
+            conn.close()
 
 # =========================================================================
 # 3. FUNCIONES AUXILIARES
@@ -331,32 +630,26 @@ init_db_completa()
 def registrar_auditoria(accion: str, detalle: str, usuario: str = "Sistema", ip: str = ""):
     """
     Registra una acción OBLIGANDO la hora de Ecuador como TEXTO PLANO.
-    Esto evita que la base de datos la convierta a UTC.
     """
     conn = None
     try:
-        # 1. Obtener la hora exacta de Ecuador
         fecha_obj = ahora_ecuador()
-        
-        # 2. TRUCO DE ORO: Convertirla a texto simple AQUI en Python
-        # Así la base de datos guarda "2026-01-01 10:00" tal cual, sin sumar 5 horas.
         fecha_str = fecha_obj.strftime("%Y-%m-%d %H:%M:%S")
-        
         conn = get_db_connection()
         if conn:
             c = conn.cursor()
             c.execute("""
-                INSERT INTO Auditoria (Accion, Detalle, Usuario, IP, Fecha) 
+                INSERT INTO Auditoria (Accion, Detalle, Usuario, IP, Fecha)
                 VALUES (%s, %s, %s, %s, %s)
-            """, (accion, detalle, usuario, ip, fecha_str)) # <--- Enviamos el texto, no el objeto
-            
+            """, (accion, detalle, usuario, ip, fecha_str))
             conn.commit()
             print(f"📝 LOG REGISTRADO (EC): {accion} - {detalle}")
     except Exception as e:
         print(f"❌ Error en auditoria: {e}")
     finally:
-        if conn: conn.close()
-    
+        if conn:
+            conn.close()
+
 def calcular_hash(ruta: str) -> str:
     """Calcula hash SHA256 de un archivo"""
     h = hashlib.sha256()
@@ -529,14 +822,6 @@ def coincidencia_difusa(partes_buscadas, palabras_en_imagen, umbral):
             
     # Éxito si encontramos TODAS las partes (Ej: Encontró "Juan" Y encontró "Perez")
     return aciertos == len(partes_buscadas)
-
-# Función auxiliar por si no la tienes
-def calcular_hash(file_path):
-    sha256_hash = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        for byte_block in iter(lambda: f.read(4096), b""):
-            sha256_hash.update(byte_block)
-    return sha256_hash.hexdigest()
     
 def calcular_estadisticas_reales() -> dict:
     conn = None # <--- 1. Inicializar en None
@@ -618,40 +903,62 @@ def calcular_estadisticas_reales() -> dict:
         if conn: conn.close()
 
 # =========================================================================
-# 4. CONFIGURACIÓN FASTAPI
+# 4. CONFIGURACIÓN FASTAPI Y SEGURIDAD HTTP
 # =========================================================================
-app = FastAPI(title="Sistema Educativo Despertar", version="7.0")
+ENABLE_DOCS = os.environ.get("ENABLE_DOCS", "false").lower() == "true"
 
-# Lista de dominios permitidos para conectar con el backend
+app = FastAPI(
+    title="Sistema Educativo Despertar",
+    version="7.1-secure",
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
+)
+
+# Lista de dominios permitidos (configurable vía ALLOWED_ORIGINS)
+_default_origins = (
+    "https://www.uepdespertar-evidencias.work,"
+    "https://uepdespertar-evidencias.work,"
+    "https://proyecto-grado-karlos.vercel.app"
+)
 origins = [
-    "https://www.uepdespertar-evidencias.work",
-    "https://uepdespertar-evidencias.work",
-    "https://proyecto-grado-karlos.vercel.app",
-    "http://localhost:5500",
-    "http://127.0.0.1:5500"
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", _default_origins).split(",")
+    if o.strip()
 ]
+if os.environ.get("ALLOW_LOCALHOST_CORS", "false").lower() == "true":
+    origins.extend(["http://localhost:5500", "http://127.0.0.1:5500"])
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"] # Esto permite al frontend leer detalles del error si los hay
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
+    expose_headers=["Content-Disposition"],
 )
 
-from fastapi.responses import JSONResponse
-from fastapi import Request
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Cache-Control"] = "no-store"
+    if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     import traceback
     error_msg = str(exc)
-    
-    # Imprimir el error en consola para debugging interno
+
+    # Imprimir el error solo en consola interna del servidor
     print(f"❌ Error Global no capturado: {error_msg}")
     traceback.print_exc()
-    
+
     return JSONResponse(
         status_code=500,
         content={
@@ -663,19 +970,18 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.on_event("startup")
 async def startup_event():
     print("\n" + "="*50)
-    print("🚀 INICIANDO SERVIDOR - MODO PRODUCCIÓN")
+    print("🚀 INICIANDO SERVIDOR - MODO PRODUCCIÓN SEGURO")
     print("="*50)
-    
+
     try:
         init_db_completa()
         print("✅ Base de datos verificada.")
-        
+
         try:
-            limpieza_duplicados_startup() 
+            limpieza_duplicados_startup()
         except Exception as e_limpieza:
             print(f"⚠️ Advertencia: La limpieza inicial falló: {e_limpieza}")
 
-        # 👇 ESTO ES LO NUEVO
         crear_coleccion_rekognition()
 
     except Exception as e:
@@ -687,190 +993,240 @@ async def startup_event():
 
 @app.get("/")
 def home():
-    """Endpoint raíz del sistema"""
+    """Endpoint raíz del sistema (sin exponer detalles internos)"""
     return {
-        "status": "online", 
-        "backend": "Sistema Educativo Despertar V7.0",
-        "cors_enabled": True,
-        "zona_horaria": "America/Guayaquil (UTC-5)",
+        "status": "online",
+        "backend": "Sistema Educativo Despertar",
         "timestamp": ahora_ecuador().isoformat()
     }
 
 @app.get("/health")
 async def health_check():
+    """Verificación de salud sin exponer estadísticas internas"""
     conn = get_db_connection()
     if conn is None:
-        return JSONResponse(content={"status": "unhealthy", "error": "No se pudo conectar a la base de datos"})
+        return JSONResponse(status_code=503, content={"status": "unhealthy"})
     try:
         c = conn.cursor()
-        c.execute("SELECT COUNT(*) as count FROM Usuarios")
-        usuarios = c.fetchone()['count']
-        
-        c.execute("SELECT COUNT(*) as count FROM Evidencias")
-        evidencias = c.fetchone()['count']
-        
+        c.execute("SELECT 1")
+        c.fetchone()
         conn.close()
-        
         return JSONResponse(content={
             "status": "healthy",
-            "timestamp": ahora_ecuador().isoformat(),
-            "database": "connected",
-            "estadisticas": {
-                "usuarios": usuarios,
-                "evidencias": evidencias
-            },
-            "aws_rekognition": "available" if rekog else "unavailable",
-            "s3_storage": "available" if s3_client else "unavailable"
+            "timestamp": ahora_ecuador().isoformat()
         })
     except Exception as e:
-        return JSONResponse(content={
-            "status": "unhealthy",
-            "error": str(e)
-        })
+        print(f"❌ Error health_check: {e}")
+        return JSONResponse(status_code=503, content={"status": "unhealthy"})
+
+@app.get("/verificar_sesion")
+async def verificar_sesion(current_user: dict = Depends(get_current_user)):
+    """Valida el token JWT en servidor y devuelve los datos autoritativos de sesión."""
+    return JSONResponse({
+        "autenticado": True,
+        "datos": {
+            "id": current_user["id"],
+            "cedula": current_user["cedula"],
+            "nombre": current_user["nombre"],
+            "apellido": current_user["apellido"],
+            "tipo": current_user["tipo"],
+            "email": current_user["email"],
+            "url_foto": firmar_url_b2(current_user["foto"]),
+        }
+    })
 
 # =========================================================================
 # 6. ENDPOINTS DE AUTENTICACIÓN
 # =========================================================================
 
 class TemaRequest(BaseModel):
-    cedula: str
+    cedula: Optional[str] = None
     tema: int # 0 = Claro, 1 = Oscuro
 
 @app.post("/actualizar_tema")
-async def actualizar_tema(datos: TemaRequest):
-    """Guarda si el usuario prefiere modo oscuro o claro"""
+async def actualizar_tema(datos: TemaRequest, current_user: dict = Depends(get_current_user)):
+    """Guarda si el usuario autenticado prefiere modo oscuro o claro"""
+    conn = None
     try:
+        tema_val = 1 if int(datos.tema) == 1 else 0
+        # Un usuario solo puede actualizar su propia preferencia de tema
+        cedula_objetivo = current_user["cedula"]
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"status": "error", "mensaje": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor()
-        c.execute("UPDATE Usuarios SET Tema = %s WHERE CI = %s", (datos.tema, datos.cedula))
+        c.execute("UPDATE Usuarios SET Tema = %s WHERE CI = %s", (tema_val, cedula_objetivo))
         conn.commit()
-        conn.close()
         return {"status": "ok", "mensaje": "Tema actualizado"}
     except Exception as e:
-        return {"status": "error", "mensaje": str(e)}
+        print(f"❌ Error actualizar_tema: {e}")
+        return JSONResponse({"status": "error", "mensaje": "No se pudo actualizar el tema."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
 
 @app.post("/iniciar_sesion")
-async def iniciar_sesion(cedula: str = Form(...), contrasena: str = Form(...)):
-    """Inicio de sesión corregido que incluye el TEMA del usuario"""
+async def iniciar_sesion(request: Request, cedula: str = Form(...), contrasena: str = Form(...)):
+    """Inicio de sesión con JWT firmado y protección contra fuerza bruta."""
+    ip_cliente = obtener_ip_cliente(request)
+    cedula_limpia = cedula.strip()
+    contrasena_limpia = contrasena.strip()
+
+    # Rate limit: máx 15 intentos / 5 min por IP y 6 intentos / 5 min por cédula
+    rate_limiter.check(f"login_ip:{ip_cliente}", limit=15, window_seconds=300)
+    rate_limiter.check(f"login_ci:{cedula_limpia}", limit=6, window_seconds=300)
+
     conn = None
     try:
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"autenticado": False, "mensaje": "Servicio temporalmente no disponible."}, status_code=503)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        c.execute("SELECT * FROM Usuarios WHERE CI = %s", (cedula.strip(),))
+        c.execute("SELECT * FROM Usuarios WHERE CI = %s", (cedula_limpia,))
         u = c.fetchone()
-        
-        pass_db = u.get('password') or u.get('Password') if u else None
-        
-        if u and verify_password(contrasena.strip(), pass_db):
-            
-            # BLOQUEO DE SEGURIDAD: Comprobar si el usuario está inactivo
-            estado_activo = u.get('Activo') if u.get('Activo') is not None else u.get('activo')
-            if estado_activo == 0:
-                registrar_auditoria("INTENTO_BLOQUEADO", f"Usuario desactivado intentó ingresar", u.get('ci') or u.get('CI'))
-                return JSONResponse({"autenticado": False, "mensaje": "⛔ Tu cuenta ha sido desactivada. Contacta al administrador."})
 
-            # Log de auditoría
-            nombre_completo = f"{u.get('Nombre') or u.get('nombre')} {u.get('Apellido') or u.get('apellido')}"
-            rol_num = u.get('Tipo') if u.get('Tipo') is not None else u.get('tipo')
-            rol_texto = "Administrador" if rol_num == 0 else "Estudiante"
-            
-            # Datos para la página web
+        pass_db = (u.get('password') or u.get('Password')) if u else None
+
+        if u and verify_password(contrasena_limpia, pass_db):
+            estado_activo = u.get('Activo') if u.get('Activo') is not None else u.get('activo')
+            if estado_activo is not None and int(estado_activo) == 0:
+                registrar_auditoria("INTENTO_BLOQUEADO", "Usuario desactivado intentó ingresar", cedula_limpia, ip_cliente)
+                return JSONResponse({"autenticado": False, "mensaje": "⛔ Tu cuenta ha sido desactivada. Contacta al administrador."}, status_code=403)
+
+            nombre = u.get('Nombre') or u.get('nombre') or ''
+            apellido = u.get('Apellido') or u.get('apellido') or ''
+            nombre_completo = f"{nombre} {apellido}".strip()
+            rol_num = int(u.get('Tipo') if u.get('Tipo') is not None else (u.get('tipo') if u.get('tipo') is not None else 1))
+            foto_raw = u.get('url_foto') or u.get('Url_Foto') or u.get('Foto') or u.get('foto') or ""
+
+            # Actualizar último acceso
+            try:
+                c.execute("UPDATE Usuarios SET Ultimo_Acceso = %s WHERE CI = %s", (ahora_ecuador(), cedula_limpia))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+
+            token = crear_access_token(cedula=cedula_limpia, tipo=rol_num, nombre=nombre_completo)
+            registrar_auditoria("INICIO_SESION", f"Acceso exitoso ({'Administrador' if rol_num == 0 else 'Estudiante'})", cedula_limpia, ip_cliente)
+
             datos_para_front = {
                 "id": u.get('id') or u.get('ID'),
                 "cedula": u.get('ci') or u.get('CI'),
-                "nombre": u.get('nombre') or u.get('Nombre'),
-                "apellido": u.get('apellido') or u.get('Apellido'),
-                "url_foto": u.get('url_foto') or u.get('Url_Foto') or "",
+                "nombre": nombre,
+                "apellido": apellido,
+                "url_foto": firmar_url_b2(foto_raw),
                 "email": u.get('email') or u.get('Email') or "",
                 "tipo": rol_num,
-                "tema": u.get('Tema') or u.get('tema') or 0, # <--- ¡AQUÍ VA EL TEMA!
+                "tema": u.get('Tema') or u.get('tema') or 0,
                 "tutorial_visto": u.get('tutorial_visto') or u.get('TutorialVisto') or 0
             }
-            
-            return JSONResponse({"autenticado": True, "datos": jsonable_encoder(datos_para_front)})
-        
-        
+
+            return JSONResponse({
+                "autenticado": True,
+                "access_token": token,
+                "token_type": "bearer",
+                "datos": jsonable_encoder(datos_para_front)
+            })
         else:
-          # Contraseña incorrecta
-          registrar_auditoria("LOGIN_FALLIDO", f"Intento fallido con cédula/ID: {cedula.strip()}", "Sistema")
-          return JSONResponse({"autenticado": False, "mensaje": "Cédula o contraseña incorrectos."})
+            registrar_auditoria("LOGIN_FALLIDO", f"Intento fallido con cédula/ID: {cedula_limpia}", "Sistema", ip_cliente)
+            return JSONResponse({"autenticado": False, "mensaje": "Cédula o contraseña incorrectos."}, status_code=401)
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Error login: {e}")
-        return JSONResponse({"autenticado": False, "mensaje": str(e)})
+        return JSONResponse({"autenticado": False, "mensaje": "Error interno al iniciar sesión."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
 
 @app.post("/buscar_estudiante")
-async def buscar_estudiante(cedula: str = Form(...)):
-    """
-    Versión BLINDADA: Ordena por ID para evitar errores con nombres de fechas.
-    """
+async def buscar_estudiante(
+    cedula: str = Form(...),
+    current_user: dict = Depends(get_current_user)
+):
+    """Devuelve perfil y galería; los estudiantes solo pueden consultar su propia cédula."""
+    cedula_solicitada = cedula.strip()
+    if current_user["tipo"] != 0 and cedula_solicitada != current_user["cedula"]:
+        raise HTTPException(status_code=403, detail="No autorizado para consultar el perfil de otro usuario.")
+
     conn = None
     try:
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"status": "error", "mensaje": "Error de conexión con la base de datos."}, status_code=503)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # 1. Buscar Datos Personales
-        c.execute("SELECT * FROM Usuarios WHERE CI = %s", (cedula.strip(),))
-        u = c.fetchone()
-        
-        if u:
-            # --- NUEVO BLOQUEO DE SEGURIDAD ESTRICTO ---
-            estado_activo = u.get('Activo') if u.get('Activo') is not None else u.get('activo')
-            if int(estado_activo) == 0:
-                return JSONResponse({"status": "error", "mensaje": "Cuenta desactivada. Acceso denegado."})
-            # -------------------------------------------
 
-            # Construir respuesta con todos los datos necesarios
+        c.execute("SELECT * FROM Usuarios WHERE CI = %s", (cedula_solicitada,))
+        u = c.fetchone()
+
+        if u:
+            estado_activo = u.get('Activo') if u.get('Activo') is not None else u.get('activo')
+            if estado_activo is not None and int(estado_activo) == 0:
+                return JSONResponse({"status": "error", "mensaje": "Cuenta desactivada. Acceso denegado."}, status_code=403)
+
+            foto_raw = u.get('url_foto') or u.get('Url_Foto') or u.get('Foto') or u.get('foto') or ""
             datos = {
                 "id": u.get('id') or u.get('ID'),
                 "cedula": u.get('ci') or u.get('CI'),
                 "nombre": u.get('nombre') or u.get('Nombre'),
                 "apellido": u.get('apellido') or u.get('Apellido'),
-                # Buscamos la foto en todas sus posibles variantes de nombre
-                "url_foto": u.get('url_foto') or u.get('Url_Foto') or u.get('Foto') or u.get('foto') or "",
+                "url_foto": firmar_url_b2(foto_raw),
                 "email": u.get('email') or u.get('Email') or "",
-                "tipo": u.get('tipo') or u.get('Tipo'),
+                "tipo": u.get('tipo') if u.get('tipo') is not None else u.get('Tipo'),
                 "tema": u.get('Tema') or u.get('tema') or 0,
-                "galeria": [] 
+                "galeria": []
             }
-            
-            # 2. Buscar Evidencias (Ocultando la carpeta interna de referencias de la IA y archivos pendientes)
-            c.execute("SELECT * FROM Evidencias WHERE CI_Estudiante = %s AND Tipo_Archivo != 'referencia' AND Estado = 1 ORDER BY id DESC", (cedula.strip(),))
+
+            c.execute(
+                "SELECT * FROM Evidencias WHERE CI_Estudiante = %s AND Tipo_Archivo != 'referencia' AND Estado = 1 ORDER BY id DESC",
+                (cedula_solicitada,)
+            )
             evidencias = c.fetchall()
             if evidencias:
-                datos['galeria'] = [dict(row) for row in evidencias]
+                datos['galeria'] = [firmar_fila_evidencia(row) for row in evidencias]
 
             return JSONResponse({"status": "ok", "encontrado": True, "datos": jsonable_encoder(datos)})
-        
-        return JSONResponse({"status": "error", "mensaje": "Usuario no encontrado"})
-        
+
+        return JSONResponse({"status": "error", "mensaje": "Usuario no encontrado"}, status_code=404)
+
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Error crítico en buscar_estudiante: {e}")
-        return JSONResponse({"status": "error", "mensaje": f"Error del servidor: {str(e)}"})
+        return JSONResponse({"status": "error", "mensaje": "Error interno al consultar el perfil."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
 
 class FotoPerfilRequest(BaseModel):
     cedula: str
     url_foto: str
 
 @app.post("/establecer_foto_perfil")
-async def establecer_foto_perfil(datos: FotoPerfilRequest):
-    """Endpoint para que el Admin elija la foto principal del estudiante"""
+async def establecer_foto_perfil(datos: FotoPerfilRequest, admin_user: dict = Depends(require_admin)):
+    """Endpoint exclusivo para Admin: elige la foto principal del estudiante."""
     conn = None
     try:
+        url_limpia = normalizar_url_b2(datos.url_foto.strip())
+        if url_limpia and not (url_limpia.startswith("https://") and "backblazeb2.com" in url_limpia):
+            return JSONResponse({"status": "error", "mensaje": "URL de foto no permitida."}, status_code=400)
+
         conn = get_db_connection()
-        if not conn: return JSONResponse({"status": "error", "mensaje": "Sin BD"}, status_code=500)
+        if not conn:
+            return JSONResponse({"status": "error", "mensaje": "Sin BD"}, status_code=500)
         c = conn.cursor()
-        c.execute("UPDATE Usuarios SET Foto = %s WHERE CI = %s", (datos.url_foto, datos.cedula))
+        c.execute("UPDATE Usuarios SET Foto = %s WHERE CI = %s", (url_limpia, datos.cedula.strip()))
         conn.commit()
+        registrar_auditoria("FOTO_PERFIL", f"Actualizó foto de perfil de {datos.cedula.strip()}", admin_user["cedula"])
         return JSONResponse({"status": "ok", "mensaje": "Foto de perfil actualizada"})
     except Exception as e:
-        if conn: conn.rollback()
-        return JSONResponse({"status": "error", "mensaje": str(e)}, status_code=500)
+        if conn:
+            conn.rollback()
+        print(f"❌ Error establecer_foto_perfil: {e}")
+        return JSONResponse({"status": "error", "mensaje": "No se pudo actualizar la foto de perfil."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
     
 # =========================================================================
 # 7. ENDPOINTS DE GESTIÓN DE USUARIOS
@@ -883,241 +1239,169 @@ async def registrar_usuario(
     cedula: str = Form(...),
     contrasena: str = Form(...),
     tipo_usuario: int = Form(...),
-    foto: UploadFile = File(...)
+    foto: UploadFile = File(...),
+    admin_user: dict = Depends(require_admin)
 ):
-    """
-    Registra un nuevo usuario con zona horaria Ecuador.
-    - Sube la foto a Backblaze B2 (S3) con ACL pública.
-    - Guarda la URL en la base de datos.
-    - Indexa el rostro en AWS Rekognition si es estudiante.
-    """
+    """Registra un nuevo usuario (solo Administrador autenticado)."""
     temp_dir = None
     conn = None
     try:
-        import re
-        
-        # 1. Limpiar y validar datos
         cedula = cedula.strip()
         contrasena = contrasena.strip()
         nombre = nombre.strip()
         apellido = apellido.strip()
-        
+
         if not cedula or not contrasena or not nombre or not apellido:
-            return JSONResponse(
-                content={"error": "Todos los campos son requeridos"},
-                status_code=400
-            )
-        
+            return JSONResponse(content={"error": "Todos los campos son requeridos"}, status_code=400)
+
         if len(cedula) != 10 or not cedula.isdigit():
-            return JSONResponse(
-                content={"error": "La cédula debe tener 10 dígitos numéricos"},
-                status_code=400
-            )
-        
+            return JSONResponse(content={"error": "La cédula debe tener 10 dígitos numéricos"}, status_code=400)
+
         if len(contrasena) < 6:
-            return JSONResponse(
-                content={"error": "La contraseña debe tener al menos 6 caracteres"},
-                status_code=400
-            )
-        
-        # 2. Conectar a la base de datos
+            return JSONResponse(content={"error": "La contraseña debe tener al menos 6 caracteres"}, status_code=400)
+
+        if int(tipo_usuario) not in (0, 1):
+            return JSONResponse(content={"error": "Rol de usuario inválido"}, status_code=400)
+
         conn = get_db_connection()
         if not conn:
-            return JSONResponse(
-                content={"error": "Error de conexión a la base de datos"},
-                status_code=500
-            )
-        
+            return JSONResponse(content={"error": "Error de conexión a la base de datos"}, status_code=500)
+
         c = conn.cursor()
-        
-        # 3. Verificar si el usuario ya existe
         c.execute("SELECT CI FROM Usuarios WHERE CI = %s", (cedula,))
         if c.fetchone():
-            conn.close()
-            return JSONResponse(
-                content={"error": "Usuario ya existe en el sistema"},
-                status_code=409
-            )
-        
-        # 4. Sanitizar nombre del archivo
-        nombre_limpio = re.sub(r'[^\w\.\-]', '_', foto.filename)
-        if not nombre_limpio:
-            nombre_limpio = "foto_perfil.jpg"
-        
-        # 5. Guardar archivo temporalmente
+            return JSONResponse(content={"error": "Usuario ya existe en el sistema"}, status_code=409)
+
+        # Validar y guardar imagen de forma segura
         temp_dir = tempfile.mkdtemp()
-        foto_path = os.path.join(temp_dir, nombre_limpio)
-        with open(foto_path, "wb") as f:
-            shutil.copyfileobj(foto.file, f)
-        
-        # 6. Subir a Backblaze B2 (S3) - ¡OBLIGATORIO!
+        foto_path, nombre_limpio = guardar_upload_seguro(
+            foto, temp_dir, ALLOWED_IMAGE_EXTS, MAX_IMAGE_BYTES, solo_imagen=True
+        )
+
         if not s3_client:
-            conn.close()
-            return JSONResponse(
-                content={"error": "Almacenamiento en nube no disponible"},
-                status_code=500
-            )
-        
+            return JSONResponse(content={"error": "Almacenamiento en nube no disponible"}, status_code=500)
+
         timestamp = int(ahora_ecuador().timestamp())
         nombre_nube = f"perfiles/{cedula}_{timestamp}_{nombre_limpio}"
-        url_foto = ""
-        
         try:
-            s3_client.upload_file(
-                foto_path,
-                BUCKET_NAME,
-                nombre_nube,
-                ExtraArgs={'ACL': 'public-read'}
-            )
-            url_foto = f"https://{BUCKET_NAME}.s3.us-east-005.backblazeb2.com/{nombre_nube}"
+            url_foto = subir_archivo_b2(foto_path, nombre_nube)
             print(f"✅ Foto subida a S3: {url_foto}")
         except Exception as e_s3:
-            conn.close()
             print(f"❌ Error subiendo a S3: {e_s3}")
-            return JSONResponse(
-                content={"error": f"Error al subir la foto a la nube: {str(e_s3)}"},
-                status_code=502
-            )
-        
-        # 7. Encriptar contraseña
+            return JSONResponse(content={"error": "Error al subir la foto a la nube."}, status_code=502)
+
         hashed_password = get_password_hash(contrasena)
-        
-        # 8. Insertar usuario en la base de datos
         fecha_str = ahora_ecuador().strftime("%Y-%m-%d %H:%M:%S")
-        
+
         c.execute("""
-            INSERT INTO Usuarios 
+            INSERT INTO Usuarios
             (Nombre, Apellido, CI, Password, Tipo, Foto, Activo, Fecha_Registro)
             VALUES (%s, %s, %s, %s, %s, %s, 1, %s)
-        """, (
-            nombre,
-            apellido,
-            cedula,
-            hashed_password,
-            tipo_usuario,
-            url_foto,
-            fecha_str
-        ))
-        
-        # 9. Indexar rostro en AWS Rekognition (solo si es estudiante)
-        if tipo_usuario == 1 and rekog:
+        """, (nombre, apellido, cedula, hashed_password, int(tipo_usuario), url_foto, fecha_str))
+
+        if int(tipo_usuario) == 1 and rekog:
             try:
-                with open(foto_path, 'rb') as image_file:
-                    image_bytes = image_file.read()
-                
-                rekog.index_faces(
-                    CollectionId=COLLECTION_ID,
-                    Image={'Bytes': image_bytes},
-                    ExternalImageId=cedula,
-                    MaxFaces=1,
-                    QualityFilter='AUTO'
-                )
-                print(f"✅ Rostro indexado en AWS para estudiante {cedula}")
+                image_bytes = preparar_imagen_aws(foto_path)
+                if image_bytes:
+                    rekog.index_faces(
+                        CollectionId=COLLECTION_ID,
+                        Image={'Bytes': image_bytes},
+                        ExternalImageId=cedula,
+                        MaxFaces=1,
+                        QualityFilter='AUTO'
+                    )
+                    print(f"✅ Rostro indexado en AWS para estudiante {cedula}")
             except Exception as e_rek:
                 print(f"⚠️ Error indexando rostro en AWS: {e_rek}")
-                # No detenemos el proceso, solo advertimos
-        
+
         conn.commit()
-        conn.close()
-        
-        # 10. Limpiar archivos temporales
-        if temp_dir and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
-        
-        # 11. Registrar auditoría
+
         tipo_txt = "Administrador" if int(tipo_usuario) == 0 else "Estudiante"
         registrar_auditoria(
             "REGISTRO_USUARIO",
-            f"El Admin creó al usuario: {nombre} {apellido} (CI: {cedula}) como {tipo_txt}",
-            "Administrador"
+            f"Admin ({admin_user['cedula']}) creó al usuario: {nombre} {apellido} (CI: {cedula}) como {tipo_txt}",
+            admin_user["cedula"]
         )
-        
-        # 12. Respuesta de éxito
+
         return JSONResponse(content={
             "status": "ok",
             "mensaje": f"Usuario {nombre} {apellido} registrado correctamente.",
-            "url_foto": url_foto
+            "url_foto": firmar_url_b2(url_foto)
         })
-    
+
+    except HTTPException:
+        raise
     except Exception as e:
+        if conn:
+            conn.rollback()
         print(f"❌ Error en registrar_usuario: {e}")
-        import traceback
-        traceback.print_exc()
-        return JSONResponse(
-            content={"error": f"Error interno del servidor: {str(e)}"},
-            status_code=500
-        )
-    
+        return JSONResponse(content={"error": "Error interno del servidor al registrar usuario."}, status_code=500)
     finally:
-        # Asegurar limpieza de recursos
         if temp_dir and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
+            shutil.rmtree(temp_dir, ignore_errors=True)
         if conn:
             conn.close()
-    
+
 @app.post("/cambiar_estado_usuario")
-async def cambiar_estado_usuario(datos: EstadoUsuarioRequest):
-    """Activa/desactiva usuario. Protege a Admins con Clave Maestra."""
+async def cambiar_estado_usuario(
+    datos: EstadoUsuarioRequest,
+    admin_user: dict = Depends(require_admin)
+):
+    """Activa/desactiva usuario (solo Admin). Protege a Admins con Clave Suprema."""
     conn = None
     try:
+        cedula_objetivo = datos.cedula.strip()
+        nuevo_estado = 1 if int(datos.activo) == 1 else 0
+
+        if cedula_objetivo == admin_user["cedula"] and nuevo_estado == 0:
+            return JSONResponse(content={"error": "No puedes desactivar tu propia cuenta en sesión."}, status_code=400)
+
         conn = get_db_connection()
-        c = conn.cursor(cursor_factory=RealDictCursor) 
-        
-        # 1. Verificar qué tipo de usuario es el objetivo
-        c.execute("SELECT Tipo, Nombre, Apellido FROM Usuarios WHERE CI = %s", (datos.cedula,))
+        if not conn:
+            return JSONResponse(content={"error": "Error de conexión a BD"}, status_code=500)
+        c = conn.cursor(cursor_factory=RealDictCursor)
+
+        c.execute("SELECT Tipo, Nombre, Apellido FROM Usuarios WHERE CI = %s", (cedula_objetivo,))
         target_user = c.fetchone()
-        
         if not target_user:
             return JSONResponse(content={"error": "Usuario no encontrado"}, status_code=404)
 
-        # --- CORRECCIÓN CLAVE AQUÍ: Usamos .get() para leer sin importar mayúsculas/minúsculas ---
         tipo_usuario = target_user.get('Tipo') if target_user.get('Tipo') is not None else target_user.get('tipo')
-        
-        # 2. LÓGICA DE PROTECCIÓN DE ADMINS
-        # Si intentan desactivar (activo=0) a un Admin (Tipo=0)
-        if tipo_usuario == 0 and datos.activo == 0:
-            # Verificamos la clave maestra
-            if not datos.clave_maestra or datos.clave_maestra != CLAVE_SUPREMA:
-                return JSONResponse(content={"error": "⛔ Acceso Denegado: Se requiere la Clave Suprema para desactivar a un Administrador."}, status_code=403)
 
-        # 3. Proceder con el cambio
-        fecha_desactivacion = ahora_ecuador() if datos.activo == 0 else None
-        
+        if int(tipo_usuario) == 0 and nuevo_estado == 0:
+            if not verificar_clave_suprema(datos.clave_maestra):
+                return JSONResponse(
+                    content={"error": "⛔ Acceso Denegado: Se requiere la Clave Suprema para desactivar a un Administrador."},
+                    status_code=403
+                )
+
+        fecha_desactivacion = ahora_ecuador() if nuevo_estado == 0 else None
         c.execute("""
-            UPDATE Usuarios 
+            UPDATE Usuarios
             SET Activo = %s, Fecha_Desactivacion = %s
             WHERE CI = %s
             RETURNING Nombre, Apellido
-        """, (datos.activo, fecha_desactivacion, datos.cedula))
-        
+        """, (nuevo_estado, fecha_desactivacion, cedula_objetivo))
+
         user = c.fetchone()
         conn.commit()
-        
-        # Leemos el resultado con seguridad también
+
         u_nombre = user.get('Nombre') or user.get('nombre')
         u_apellido = user.get('Apellido') or user.get('apellido')
-        
         nombre_completo = f"{u_nombre} {u_apellido}"
-        estado_texto = "activada" if datos.activo == 1 else "desactivada"
-        registrar_auditoria("CAMBIO_ESTADO", f"Cuenta de {nombre_completo} {estado_texto}", "Admin")
-        
-        return JSONResponse(content={"mensaje": "OK", "nombre": nombre_completo})
-        
-    except Exception as e:
-        if conn: conn.rollback()
-        # Imprimimos el error en la consola del servidor para que sepas qué pasó
-        print(f"❌ Error cambiando estado: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=500)
-    finally:
-        if conn: conn.close()
+        estado_texto = "activada" if nuevo_estado == 1 else "desactivada"
+        registrar_auditoria("CAMBIO_ESTADO", f"Cuenta de {nombre_completo} ({cedula_objetivo}) {estado_texto}", admin_user["cedula"])
 
-class EditarUsuarioRequest(BaseModel):
-    cedula_original: str
-    nombre: str
-    apellido: str
-    nueva_cedula: str
-    tipo: int
-    clave_maestra: str
+        return JSONResponse(content={"mensaje": "OK", "nombre": nombre_completo})
+
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        print(f"❌ Error cambiando estado: {e}")
+        return JSONResponse(content={"error": "Error interno al cambiar el estado del usuario."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
 
 class EditarUsuarioRequest(BaseModel):
     cedula_original: str
@@ -1128,154 +1412,147 @@ class EditarUsuarioRequest(BaseModel):
     clave_maestra: str
 
 @app.post("/editar_usuario")
-async def editar_usuario(datos: EditarUsuarioRequest):
-    """Edita los datos de un usuario tras verificar la Clave Suprema"""
+async def editar_usuario(
+    datos: EditarUsuarioRequest,
+    admin_user: dict = Depends(require_admin)
+):
+    """Edita los datos de un usuario tras verificar sesión Admin y Clave Suprema."""
     conn = None
     try:
-        # Validar la clave maestra
-        if datos.clave_maestra != CLAVE_SUPREMA:
+        if not verificar_clave_suprema(datos.clave_maestra):
             return JSONResponse(
                 content={"error": "⛔ Acceso Denegado: Clave Suprema incorrecta."},
                 status_code=403
             )
 
+        cedula_orig = datos.cedula_original.strip()
+        nueva_ced = datos.nueva_cedula.strip()
+        if len(nueva_ced) != 10 or not nueva_ced.isdigit():
+            return JSONResponse(content={"error": "La nueva cédula debe tener 10 dígitos numéricos."}, status_code=400)
+        if int(datos.tipo) not in (0, 1):
+            return JSONResponse(content={"error": "Rol de usuario inválido."}, status_code=400)
+
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse(content={"error": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # Verificar si la nueva cédula ya existe (solo si se está cambiando)
-        if datos.cedula_original != datos.nueva_cedula:
-            c.execute("SELECT CI FROM Usuarios WHERE CI = %s", (datos.nueva_cedula,))
+
+        if cedula_orig != nueva_ced:
+            c.execute("SELECT CI FROM Usuarios WHERE CI = %s", (nueva_ced,))
             if c.fetchone():
                 return JSONResponse(
                     content={"error": "La nueva cédula ya está registrada para otro usuario."},
                     status_code=409
                 )
 
-        # Iniciar transacción
-        # Al actualizar la cédula, actualizamos también en las tablas relacionadas
-        
-        # 1. Actualizar evidencias y solicitudes asociadas si la cédula cambia
-        if datos.cedula_original != datos.nueva_cedula:
-            c.execute("UPDATE Evidencias SET CI_Estudiante = %s WHERE CI_Estudiante = %s", 
-                     (datos.nueva_cedula, datos.cedula_original))
-            
-            c.execute("UPDATE Solicitudes SET CI_Solicitante = %s WHERE CI_Solicitante = %s", 
-                     (datos.nueva_cedula, datos.cedula_original))
+            c.execute("UPDATE Evidencias SET CI_Estudiante = %s WHERE CI_Estudiante = %s", (nueva_ced, cedula_orig))
+            c.execute("UPDATE Solicitudes SET CI_Solicitante = %s WHERE CI_Solicitante = %s", (nueva_ced, cedula_orig))
 
-        # 2. Actualizar el usuario
         c.execute("""
-            UPDATE Usuarios 
-            SET Nombre = %s, 
-                Apellido = %s, 
-                CI = %s, 
+            UPDATE Usuarios
+            SET Nombre = %s,
+                Apellido = %s,
+                CI = %s,
                 Tipo = %s
             WHERE CI = %s
-        """, (
-            datos.nombre, 
-            datos.apellido, 
-            datos.nueva_cedula, 
-            datos.tipo, 
-            datos.cedula_original
-        ))
+        """, (datos.nombre.strip(), datos.apellido.strip(), nueva_ced, int(datos.tipo), cedula_orig))
 
-        # 3. Registrar auditoría
-        detalle = f"Editó usuario {datos.cedula_original} -> {datos.nueva_cedula} ({datos.nombre} {datos.apellido})"
+        detalle = f"Editó usuario {cedula_orig} -> {nueva_ced} ({datos.nombre.strip()} {datos.apellido.strip()})"
         fecha_str = ahora_ecuador().strftime("%Y-%m-%d %H:%M:%S")
         c.execute("""
-            INSERT INTO Auditoria (Accion, Detalle, Usuario, Fecha) 
+            INSERT INTO Auditoria (Accion, Detalle, Usuario, Fecha)
             VALUES (%s, %s, %s, %s)
-        """, ("EDICION_USUARIO", detalle, "Administrador", fecha_str))
+        """, ("EDICION_USUARIO", detalle, admin_user["cedula"], fecha_str))
 
         conn.commit()
-        
-        return JSONResponse({
-            "status": "ok", 
-            "mensaje": "Usuario actualizado correctamente"
-        })
-        
+        return JSONResponse({"status": "ok", "mensaje": "Usuario actualizado correctamente"})
+
     except Exception as e:
-        if conn: conn.rollback()
+        if conn:
+            conn.rollback()
         print(f"❌ Error editando usuario: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=500)
+        return JSONResponse(content={"error": "Error interno al editar el usuario."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
 
 @app.delete("/eliminar_usuario/{cedula}")
 async def eliminar_usuario(
-    cedula: str, 
-    admin_cedula: str = Form(...), 
-    admin_pass: str = Form(...) 
+    cedula: str,
+    admin_cedula: Optional[str] = Form(None),
+    admin_pass: str = Form(...),
+    admin_user: dict = Depends(require_admin)
 ):
     conn = None
-    try:  
+    try:
+        cedula_objetivo = cedula.strip()
+        if cedula_objetivo == admin_user["cedula"]:
+            return JSONResponse({"error": "No puedes eliminar tu propia cuenta en sesión."}, status_code=400)
+
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # 1. Verificar credenciales del administrador que solicita el borrado
-        c.execute("SELECT Tipo, Password FROM Usuarios WHERE CI = %s", (admin_cedula,))
+
+        # Verificar contraseña contra el Administrador autenticado en el JWT
+        c.execute("SELECT Tipo, Password FROM Usuarios WHERE CI = %s", (admin_user["cedula"],))
         admin = c.fetchone()
-    
-        if not admin or admin['Tipo'] != 0 or not verify_password(admin_pass, admin.get('Password') or admin.get('password')):
+        admin_tipo = (admin.get('Tipo') if admin.get('Tipo') is not None else admin.get('tipo')) if admin else None
+        admin_hash = (admin.get('Password') or admin.get('password')) if admin else None
+
+        if not admin or int(admin_tipo) != 0 or not verify_password(admin_pass.strip(), admin_hash):
             return JSONResponse({"error": "Credenciales de administrador inválidas o sin permisos"}, status_code=403)
-        
-        # 2. Obtener evidencias del estudiante ANTES de borrarlas
-        c.execute("SELECT Url_Archivo, Hash FROM Evidencias WHERE CI_Estudiante = %s", (cedula,))
+
+        c.execute("SELECT Url_Archivo, Hash FROM Evidencias WHERE CI_Estudiante = %s", (cedula_objetivo,))
         evidencias = c.fetchall()
 
-        # 3. Borrado Inteligente en la nube (B2)
         if s3_client and BUCKET_NAME:
             for ev in evidencias:
                 url = ev.get('Url_Archivo') or ev.get('url_archivo')
                 hash_arch = ev.get('Hash') or ev.get('hash')
-                
-                if not url or not hash_arch: continue
+                if not url or not hash_arch:
+                    continue
 
-                # SEGURIDAD: Contamos si este mismo Hash (archivo) está asignado a otros estudiantes
-                c.execute("SELECT COUNT(*) as total FROM Evidencias WHERE Hash = %s AND CI_Estudiante != %s", (hash_arch, cedula))
+                c.execute("SELECT COUNT(*) as total FROM Evidencias WHERE Hash = %s AND CI_Estudiante != %s", (hash_arch, cedula_objetivo))
                 count_res = c.fetchone()
                 en_uso_por_otros = count_res['total'] if count_res else 0
 
-                # Solo borramos el archivo físico en la nube si NADIE MÁS lo tiene
-                if en_uso_por_otros == 0 and "backblazeb2.com" in url:
-                    try:
-                        partes = url.split(f"/file/{BUCKET_NAME}/")
-                        if len(partes) > 1:
-                            s3_client.delete_object(Bucket=BUCKET_NAME, Key=partes[1])
-                    except Exception as e:
-                        print(f"⚠️ No se pudo borrar archivo B2: {e}")
+                if en_uso_por_otros == 0:
+                    file_key = extraer_key_b2(url)
+                    if file_key:
+                        try:
+                            s3_client.delete_object(Bucket=BUCKET_NAME, Key=file_key)
+                        except Exception as e:
+                            print(f"⚠️ No se pudo borrar archivo B2: {e}")
 
-        # 4. Borrar registros SQL de evidencias de este estudiante (esto no afecta a los demás)
-        c.execute("DELETE FROM Evidencias WHERE CI_Estudiante = %s", (cedula,))
-        
-        # 5. Borrar la foto de perfil en la nube (solo si existe y no es la de por defecto)
-        c.execute("SELECT Foto FROM Usuarios WHERE CI = %s", (cedula,))
+        c.execute("DELETE FROM Evidencias WHERE CI_Estudiante = %s", (cedula_objetivo,))
+
+        c.execute("SELECT Foto FROM Usuarios WHERE CI = %s", (cedula_objetivo,))
         usuario = c.fetchone()
-        
         if usuario:
             url_foto = usuario.get('Foto') or usuario.get('foto')
-            if url_foto and "backblazeb2.com" in url_foto:
+            foto_key = extraer_key_b2(url_foto)
+            if foto_key and s3_client and BUCKET_NAME:
                 try:
-                    partes = url_foto.split(f"/file/{BUCKET_NAME}/")
-                    if len(partes) > 1:
-                        s3_client.delete_object(Bucket=BUCKET_NAME, Key=partes[1])
+                    s3_client.delete_object(Bucket=BUCKET_NAME, Key=foto_key)
                 except Exception as e:
-                      print(f"⚠️ No se pudo borrar foto perfil B2: {e}")
+                    print(f"⚠️ No se pudo borrar foto perfil B2: {e}")
 
-        # 6. Finalmente borrar el usuario de la base de datos
-        c.execute("DELETE FROM Usuarios WHERE CI = %s", (cedula,))
-        
+        c.execute("DELETE FROM Usuarios WHERE CI = %s", (cedula_objetivo,))
         conn.commit()
-        
-        registrar_auditoria("ELIMINACION_USUARIO", f"Admin (CI: {admin_cedula}) eliminó al usuario {cedula}", "Administrador")
+
+        registrar_auditoria("ELIMINACION_USUARIO", f"Admin (CI: {admin_user['cedula']}) eliminó al usuario {cedula_objetivo}", admin_user["cedula"])
         return JSONResponse({"mensaje": "Usuario y sus datos exclusivos eliminados correctamente. Evidencias compartidas protegidas."})
-        
-    except Exception as e: 
+
+    except Exception as e:
         import traceback
         print(f"❌ Error eliminando usuario completo: {traceback.format_exc()}")
-        if conn: conn.rollback()
-        return JSONResponse({"error": str(e)}, status_code=500)
+        if conn:
+            conn.rollback()
+        return JSONResponse({"error": "Error interno al eliminar el usuario."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
     
 # =========================================================================
 # 8. ENDPOINTS DE EVIDENCIAS
@@ -1473,72 +1750,60 @@ def procesar_video_largo_background(path: str, url_final: str, file_hash: str, t
 # 2. ENDPOINT PRINCIPAL DE SUBIDA (Fotos rápidas, Videos al Background)
 # =========================================================================
 @app.post("/subir_evidencia_ia")
-def subir_evidencia_ia(background_tasks: BackgroundTasks, archivo: UploadFile = File(...)):
+def subir_evidencia_ia(
+    background_tasks: BackgroundTasks,
+    archivo: UploadFile = File(...),
+    admin_user: dict = Depends(require_admin)
+):
     temp_dir = None
     conn = None
     try:
-        import re
-        nombre_original = archivo.filename
-        nombre_limpio = re.sub(r'[^\w\.\-]', '_', nombre_original)
+        temp_dir = tempfile.mkdtemp()
+        path, nombre_limpio = guardar_upload_seguro(
+            archivo, temp_dir, ALLOWED_EVIDENCE_EXTS, MAX_EVIDENCE_BYTES, solo_imagen=False
+        )
+        nombre_original = nombre_limpio
         print(f"📥 Procesando entrada: {nombre_original}")
 
-        temp_dir = tempfile.mkdtemp()
-        path = os.path.join(temp_dir, nombre_limpio)
-        
-        with open(path, "wb") as f:
-            shutil.copyfileobj(archivo.file, f)
-
         file_hash = calcular_hash(path)
-        
+
         conn = get_db_connection()
-        if not conn: return JSONResponse({"status": "error", "mensaje": "Error de BD"}, status_code=500)
+        if not conn:
+            return JSONResponse({"status": "error", "mensaje": "Error de BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 1. NUEVA LÓGICA INTELIGENTE DE DUPLICADOS
         c.execute("SELECT Url_Archivo, Tamanio_KB FROM Evidencias WHERE Hash = %s LIMIT 1", (file_hash,))
         ev_existente = c.fetchone()
-        
+
         url_final = ""
         tamanio_kb = 0
         archivo_reutilizado = False
 
-        # 2. DEFINIR TIPO
         ext = os.path.splitext(nombre_limpio)[1].lower()
-        es_imagen = ext in ['.jpg', '.jpeg', '.png', '.bmp', '.webp', '.avif']
-        es_video = ext in ['.mp4', '.avi', '.mov', '.mkv', '.webm']
+        es_imagen = ext in ALLOWED_IMAGE_EXTS
+        es_video = ext in ALLOWED_VIDEO_EXTS
         tipo_archivo = "video" if es_video else ("imagen" if es_imagen else "documento")
 
         if ev_existente:
-            # Si ya existe, NO subimos a S3, pero guardamos la ruta local para pasarlo por la IA
             url_final = ev_existente.get('Url_Archivo') or ev_existente.get('url_archivo')
             tamanio_kb = ev_existente.get('Tamanio_KB') or ev_existente.get('tamanio_kb') or 0
             archivo_reutilizado = True
             path_procesado = path
             print(f"♻️ Hash detectado. Reutilizando URL para re-análisis IA: {url_final}")
         else:
-            # 3. SUBIR A LA NUBE S3 INMEDIATAMENTE (Solo si es nuevo)
             path_procesado = garantizar_limite_storage(path)
             tamanio_kb = os.path.getsize(path_procesado) / 1024
             timestamp = int(ahora_ecuador().timestamp())
             nombre_nube = f"evidencias/{timestamp}_{nombre_limpio}"
-            
-            if s3_client:
-                s3_client.upload_file(path_procesado, BUCKET_NAME, nombre_nube, ExtraArgs={'ACL': 'public-read'})
-                url_final = f"https://{BUCKET_NAME}.s3.us-east-005.backblazeb2.com/{nombre_nube}"
-            else:
-                raise HTTPException(status_code=500, detail="Sin conexión a almacenamiento S3.")
+            url_final = subir_archivo_b2(path_procesado, nombre_nube)
 
-        # ====================================================
-        # 4A. BIFURCACIÓN PARA VIDEOS
-        # ====================================================
         if es_video:
             background_tasks.add_task(procesar_video_largo_background, path_procesado, url_final, file_hash, tamanio_kb, nombre_original, temp_dir)
             conn.close()
+            conn = None
+            temp_dir = None  # Lo limpia el background task
             return JSONResponse({"status": "exito", "mensaje": "🎬 Video recibido. La IA lo está analizando en segundo plano."})
-        
-        # ====================================================
-        # 4B. BIFURCACIÓN PARA IMÁGENES (PROCESAMIENTO RÁPIDO)
-        # ====================================================
+
         elif es_imagen:
             cedulas_detectadas = set()
             try:
@@ -1548,31 +1813,30 @@ def subir_evidencia_ia(background_tasks: BackgroundTasks, archivo: UploadFile = 
                 cedulas_detectadas.update(textos_ceds)
             except Exception as e:
                 print(f"Error IA Imagen: {e}")
-            
+
             asignados_nuevos = []
             ya_asignados = []
-            
+
             if cedulas_detectadas:
                 for ced in cedulas_detectadas:
                     c.execute("SELECT Nombre, Apellido, Tipo FROM Usuarios WHERE CI=%s", (ced,))
                     u = c.fetchone()
                     if u and (u.get('Tipo') or u.get('tipo')) == 1:
                         nombre_completo = f"{u.get('Nombre') or u.get('nombre')} {u.get('Apellido') or u.get('apellido')}"
-                        
-                        # VERIFICAMOS SI ESTE ALUMNO ES NUEVO PARA ESTE ARCHIVO
                         c.execute("SELECT id FROM Evidencias WHERE CI_Estudiante=%s AND Hash=%s", (ced, file_hash))
                         if not c.fetchone():
                             c.execute("""
-                                INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente) 
+                                INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente)
                                 VALUES (%s, %s, %s, 1, 'imagen', %s, 1)
                             """, (ced, url_final, file_hash, tamanio_kb))
                             asignados_nuevos.append(nombre_completo)
                         else:
                             ya_asignados.append(nombre_completo)
-                
+
                 if asignados_nuevos:
                     msg = f"✅ Imagen asignada a nuevos estudiantes: {', '.join(asignados_nuevos)}."
-                    if ya_asignados: msg += f" (Ya la tenían: {', '.join(ya_asignados)})"
+                    if ya_asignados:
+                        msg += f" (Ya la tenían: {', '.join(ya_asignados)})"
                     status = "exito"
                 elif ya_asignados:
                     msg = f"♻️ Archivo analizado, pero todos los rostros ya tenían esta evidencia: {', '.join(ya_asignados)}."
@@ -1583,74 +1847,69 @@ def subir_evidencia_ia(background_tasks: BackgroundTasks, archivo: UploadFile = 
             else:
                 if not archivo_reutilizado:
                     c.execute("""
-                        INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente) 
+                        INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente)
                         VALUES ('PENDIENTE', %s, %s, 1, 'imagen', %s, 0)
                     """, (url_final, file_hash, tamanio_kb))
                     msg = "⚠️ Sin rostros. Guardada en 'Pendientes'."
                     status = "alerta"
-                    registrar_auditoria("SUBIDA_IA_PENDIENTE", f"Archivo '{nombre_original}' enviado a Pendientes", "Sistema IA")
+                    registrar_auditoria("SUBIDA_IA_PENDIENTE", f"Archivo '{nombre_original}' enviado a Pendientes", admin_user["cedula"])
                 else:
                     msg = "⚠️ Sin rostros detectados. La imagen original se mantiene en la BD sin cambios."
                     status = "alerta"
 
             conn.commit()
-            conn.close()
-            if temp_dir and os.path.exists(temp_dir): shutil.rmtree(temp_dir)
             return JSONResponse({"status": status, "mensaje": msg})
-        
-        # ====================================================
-        # 4C. BIFURCACIÓN PARA DOCUMENTOS (SIN IA)
-        # ====================================================
+
         else:
             if not archivo_reutilizado:
                 c.execute("""
-                    INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente) 
+                    INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente)
                     VALUES ('PENDIENTE', %s, %s, 1, %s, %s, 0)
                 """, (url_final, file_hash, tipo_archivo, tamanio_kb))
                 conn.commit()
-                registrar_auditoria("SUBIDA_IA_PENDIENTE", f"Archivo '{nombre_original}' enviado a Pendientes", "Sistema IA")
+                registrar_auditoria("SUBIDA_IA_PENDIENTE", f"Archivo '{nombre_original}' enviado a Pendientes", admin_user["cedula"])
                 msg = "📄 Documento guardado en 'Pendientes'. Requiere asignación manual."
             else:
                 msg = "📄 El documento ya estaba registrado en el sistema."
-                
-            conn.close()
-            if temp_dir and os.path.exists(temp_dir): shutil.rmtree(temp_dir)
+
             return JSONResponse({"status": "alerta", "mensaje": msg})
 
+    except HTTPException:
+        raise
     except Exception as e:
-        if temp_dir and os.path.exists(temp_dir): shutil.rmtree(temp_dir)
-        return JSONResponse({"status": "error", "mensaje": f"Error del servidor: {str(e)}"}, status_code=500)
+        print(f"❌ Error subir_evidencia_ia: {e}")
+        return JSONResponse({"status": "error", "mensaje": "Error interno al procesar la evidencia."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 @app.post("/subir_manual")
 async def subir_manual(
-    cedulas: str = Form(...), 
-    archivo: UploadFile = File(...)
+    cedulas: str = Form(...),
+    archivo: UploadFile = File(...),
+    admin_user: dict = Depends(require_admin)
 ):
-    """
-    Sube una evidencia manualmente.
-    CORRECCIÓN: Si el archivo ya existe (asignado a otro alumno), 
-    RECICLA la URL y asigna el permiso al nuevo alumno sin dar error de duplicado.
-    """
+    """Sube una evidencia manualmente (solo Admin autenticado, con validación segura)."""
     temp_dir = None
     conn = None
     try:
-        # 1. Validar que existan cédulas
         lista_cedulas = [c.strip() for c in cedulas.split(",") if c.strip()]
         if not lista_cedulas:
-            return JSONResponse(content={"status": "error", "mensaje": "Debe especificar al menos una cédula"})
-        
-        # 2. Guardar archivo temporalmente para calcular Hash
+            return JSONResponse(content={"status": "error", "mensaje": "Debe especificar al menos una cédula"}, status_code=400)
+
         temp_dir = tempfile.mkdtemp()
-        path = os.path.join(temp_dir, archivo.filename)
-        with open(path, "wb") as f:
-            shutil.copyfileobj(archivo.file, f)
-        
+        path, nombre_limpio = guardar_upload_seguro(
+            archivo, temp_dir, ALLOWED_EVIDENCE_EXTS, MAX_EVIDENCE_BYTES, solo_imagen=False
+        )
+
         file_hash = calcular_hash(path)
         conn = get_db_connection()
-        c = conn.cursor(cursor_factory=RealDictCursor) 
-        
-        # --- LÓGICA INTELIGENTE DE REUTILIZACIÓN ---
-        # 3. Verificar si el archivo ya existe físicamente en el sistema
+        if not conn:
+            return JSONResponse(content={"status": "error", "mensaje": "Error de BD"}, status_code=500)
+        c = conn.cursor(cursor_factory=RealDictCursor)
+
         c.execute("SELECT Url_Archivo, Tamanio_KB FROM Evidencias WHERE Hash = %s LIMIT 1", (file_hash,))
         evidencia_existente = c.fetchone()
 
@@ -1659,43 +1918,26 @@ async def subir_manual(
         reutilizado = False
 
         if evidencia_existente:
-            # CASO A: El archivo YA EXISTE (Ej: Lo tiene el estudiante A)
-            # No lo subimos de nuevo. Reutilizamos la URL y el peso.
             url_final = evidencia_existente.get('Url_Archivo') or evidencia_existente.get('url_archivo')
             tamanio_kb = evidencia_existente.get('Tamanio_KB') or evidencia_existente.get('tamanio_kb') or 0
             reutilizado = True
             print(f"♻️ Archivo existente detectado. Reutilizando URL: {url_final}")
         else:
-            # CASO B: El archivo es NUEVO. Lo subimos a la nube.
             path_procesado = garantizar_limite_storage(path)
             tamanio_kb = os.path.getsize(path_procesado) / 1024
-            url_final = f"/local/{archivo.filename}"
-            
-            if s3_client:
-                try:
-                    nombre_nube = f"evidencias/manual_{int(ahora_ecuador().timestamp())}_{archivo.filename}"
-                    s3_client.upload_file(path_procesado, BUCKET_NAME, nombre_nube, ExtraArgs={'ACL': 'public-read'})
-                    url_final = f"https://{BUCKET_NAME}.s3.us-east-005.backblazeb2.com/{nombre_nube}"
-                except Exception as e_upload:
-                    print(f"⚠️ Error subiendo a S3: {e_upload}")
-            
-        # 4. Asignar a cada estudiante de la lista (Verificando que ESE estudiante no lo tenga ya)
+            nombre_nube = f"evidencias/manual_{int(ahora_ecuador().timestamp())}_{nombre_limpio}"
+            url_final = subir_archivo_b2(path_procesado, nombre_nube)
+
         count = 0
         omitidos = 0
-        
-        # Detectar tipo archivo
-        ext = os.path.splitext(archivo.filename)[1].lower()
-        es_video = ext in ['.mp4', '.avi', '.mov', '.mkv']
-        tipo_archivo = "video" if es_video else "imagen"
-        if ext in ['.pdf', '.doc', '.docx']: tipo_archivo = "documento"
+        ext = os.path.splitext(nombre_limpio)[1].lower()
+        es_video = ext in ALLOWED_VIDEO_EXTS
+        tipo_archivo = "video" if es_video else ("documento" if ext in ALLOWED_DOC_EXTS else "imagen")
 
         for ced in lista_cedulas:
-            # Verificamos si ESTE estudiante ya tiene ESTE archivo
             c.execute("SELECT id FROM Evidencias WHERE CI_Estudiante=%s AND Hash=%s", (ced, file_hash))
             ya_lo_tiene = c.fetchone()
-
             if not ya_lo_tiene:
-                # Verificamos que el estudiante exista
                 c.execute("SELECT CI FROM Usuarios WHERE CI=%s", (ced,))
                 if c.fetchone():
                     c.execute("""
@@ -1705,122 +1947,113 @@ async def subir_manual(
                     count += 1
             else:
                 omitidos += 1
-        
+
         conn.commit()
-        
-        # Mensaje de respuesta
+
         if count > 0:
             msg = f"✅ Éxito: Archivo asignado a {count} estudiante(s)."
-            if reutilizado: msg += " (Archivo reutilizado sin resubir)."
-            registrar_auditoria("SUBIDA_MANUAL", f"Admin asignó '{archivo.filename}' a {count} usuarios.", "Administrador")
+            if reutilizado:
+                msg += " (Archivo reutilizado sin resubir)."
+            registrar_auditoria("SUBIDA_MANUAL", f"Admin asignó '{nombre_limpio}' a {count} usuarios.", admin_user["cedula"])
             return JSONResponse({"status": "ok", "mensaje": msg})
+        elif omitidos > 0:
+            return JSONResponse({"status": "alerta", "mensaje": "⚠️ Los estudiantes seleccionados ya tenían este archivo asignado."})
         else:
-            if omitidos > 0:
-                return JSONResponse({"status": "alerta", "mensaje": f"⚠️ Los estudiantes seleccionados ya tenían este archivo asignado."})
-            else:
-                return JSONResponse({"status": "error", "mensaje": "No se pudo asignar a ningún estudiante válido."})
+            return JSONResponse({"status": "error", "mensaje": "No se pudo asignar a ningún estudiante válido."}, status_code=400)
 
+    except HTTPException:
+        raise
     except Exception as e:
-        if conn: conn.rollback()
+        if conn:
+            conn.rollback()
         print(f"❌ Error en subir_manual: {e}")
-        return JSONResponse({"status": "error", "mensaje": str(e)})
+        return JSONResponse({"status": "error", "mensaje": "Error interno al subir la evidencia."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
         if temp_dir and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
+            shutil.rmtree(temp_dir, ignore_errors=True)
     
 # =========================================================================
 # 9. ENDPOINTS DE BACKUP Y MANTENIMIENTO
 # =========================================================================
 
 @app.get("/crear_backup")
-async def crear_backup():
-    """Genera un archivo SQL con los datos REALES de Supabase"""
+async def crear_backup(admin_user: dict = Depends(require_admin)):
+    """Genera un archivo SQL con los datos REALES de Supabase (solo Admin)."""
+    conn = None
     try:
         conn = get_db_connection()
-        
-        # 🔥 ESTA ES LA LÍNEA MÁGICA QUE FALTABA
-        # Desactivamos el "Modo Diccionario" para que nos de los valores reales (tuplas)
-        conn.cursor_factory = None 
-        
+        if not conn:
+            return JSONResponse(content={"error": "Error de conexión a BD"}, status_code=500)
+
+        conn.cursor_factory = None
         c = conn.cursor()
-        
-        # Buffer en memoria
+
         output = io.StringIO()
         output.write(f"-- RESPALDO SISTEMA DESPERTAR --\n")
         output.write(f"-- FECHA: {ahora_ecuador()} --\n\n")
-        
+
         tablas = ['Usuarios', 'Evidencias', 'Solicitudes', 'Auditoria', 'Metricas_Sistema']
-        
+
         for tabla in tablas:
             try:
-                # 1. Obtener datos
                 c.execute(f"SELECT * FROM {tabla}")
                 filas = c.fetchall()
-                
-                # 2. Obtener nombres de columnas
+
                 if c.description:
                     columnas = [desc[0] for desc in c.description]
                     cols_str = ", ".join(columnas)
-                    
                     output.write(f"\n-- DATA TABLE: {tabla} --\n")
-                    
+
                     for fila in filas:
                         vals = []
-                        # Ahora 'fila' es una lista de valores reales ('Juan', 'Perez'...), no de llaves.
-                        for val in fila: 
+                        for val in fila:
                             if val is None:
                                 vals.append("NULL")
-                            elif isinstance(val, (int, float)):
-                                vals.append(str(val))
                             elif isinstance(val, bool):
                                 vals.append("TRUE" if val else "FALSE")
+                            elif isinstance(val, (int, float)):
+                                vals.append(str(val))
                             else:
-                                # Escapar comillas simples para SQL
                                 clean_val = str(val).replace("'", "''")
                                 vals.append(f"'{clean_val}'")
-                        
                         vals_str = ", ".join(vals)
                         output.write(f"INSERT INTO {tabla} ({cols_str}) VALUES ({vals_str});\n")
             except Exception as e_tab:
                 output.write(f"-- Error exportando tabla {tabla}: {e_tab} --\n")
 
-        conn.close()
-        
-        # Preparar descarga
         fecha_str = ahora_ecuador().strftime("%Y%m%d_%H%M")
         nombre_archivo = f"backup_completo_{fecha_str}.sql"
-        
+
         mem_bytes = io.BytesIO(output.getvalue().encode('utf-8'))
         output.close()
         mem_bytes.seek(0)
-        
+
+        registrar_auditoria("BACKUP_SQL", "Admin descargó respaldo SQL de la base de datos", admin_user["cedula"])
+
         return StreamingResponse(
             mem_bytes,
             media_type="application/sql",
             headers={"Content-Disposition": f"attachment; filename={nombre_archivo}"}
         )
-        
+
     except Exception as e:
         print(f"❌ Error backup SQL: {e}")
-        return JSONResponse(content={"error": str(e)}, status_code=500)
+        return JSONResponse(content={"error": "Error interno generando respaldo SQL."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
 
 @app.get("/descargar_multimedia_zip")
-async def descargar_multimedia_zip():
-    """
-    Descarga evidencias S3 en un ZIP.
-    V3.0 - FINAL: Sin reportes de texto y con nombres de archivo corregidos 
-    para evitar errores de 'archivo dañado' en Windows/Word.
-    """
+async def descargar_multimedia_zip(admin_user: dict = Depends(require_admin)):
+    """Descarga evidencias S3 en un ZIP (solo Admin)."""
+    conn = None
     try:
-        from urllib.parse import unquote
-        import re # Importante para limpiar los nombres
-
         if not s3_client or not BUCKET_NAME:
             return JSONResponse({"error": "S3 no configurado"}, status_code=500)
 
-        # 1. ESPIAR EL BUCKET (Mapa de Realidad)
-        mapa_nube = {} 
+        mapa_nube = {}
         try:
             print("🕵️ Escaneando bucket real para descarga limpia...")
             paginator = s3_client.get_paginator('list_objects_v2')
@@ -1828,97 +2061,70 @@ async def descargar_multimedia_zip():
                 if 'Contents' in page:
                     for obj in page['Contents']:
                         full_key = obj['Key']
-                        # Guardamos el nombre limpio para buscarlo después
                         nombre_limpio = full_key.split('/')[-1]
                         mapa_nube[nombre_limpio] = full_key
         except Exception as e_scan:
-            return JSONResponse({"error": f"Error escaneando bucket: {str(e_scan)}"}, status_code=500)
+            print(f"❌ Error escaneando bucket: {e_scan}")
+            return JSONResponse({"error": "Error al acceder al almacenamiento en nube."}, status_code=500)
 
-        # 2. OBTENER DATOS DE LA BD
         conn = get_db_connection()
-        conn.cursor_factory = None 
-        c = conn.cursor()
-        
-        # Truco para leer rápido y luego cerrar
-        conn.close()
-        conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
         c.execute("SELECT * FROM Evidencias")
         evidencias = c.fetchall()
-        conn.close()
 
         if not evidencias:
             return JSONResponse({"error": "Tabla Evidencias vacía"}, status_code=404)
 
-        # 3. EMPAREJAR Y DESCARGAR (SIN LOGS DE TEXTO)
         zip_buffer = io.BytesIO()
-
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-            
             for ev in evidencias:
                 url = ev.get('Url_Archivo') or ev.get('url_archivo') or ""
                 id_ev = ev.get('id') or ev.get('ID')
-                
-                if not url: continue
+                if not url:
+                    continue
 
-                # Nombre original de la BD
-                nombre_buscado = url.split('/')[-1]
-                nombre_buscado = unquote(nombre_buscado)
-                
-                # BUSCAMOS EN EL MAPA REAL
-                real_key = mapa_nube.get(nombre_buscado)
-                
+                real_key = extraer_key_b2(url)
+                nombre_buscado = unquote(url.split("?", 1)[0].split('/')[-1])
+                if not real_key:
+                    real_key = mapa_nube.get(nombre_buscado)
+
                 if real_key:
                     try:
-                        # Descargar desde la nube
                         file_obj = s3_client.get_object(Bucket=BUCKET_NAME, Key=real_key)
                         file_content = file_obj['Body'].read()
-                        
-                        # --- SANITIZACIÓN DE NOMBRE (SOLUCIÓN AL DOCX CORRUPTO) ---
-                        # 1. Quitamos espacios y paréntesis que rompen los ZIPs a veces
                         nombre_seguro = re.sub(r'[^\w\.-]', '_', nombre_buscado)
-                        
-                        # 2. Construimos el nombre final dentro del ZIP
-                        # Quedará algo como: evidencia_123_Proyecto_Grado_Oficial.docx
                         nombre_zip = f"evidencia_{id_ev}_{nombre_seguro}"
-                        
-                        # Guardar en ZIP
                         zip_file.writestr(nombre_zip, file_content)
-                        
                     except Exception as e:
                         print(f"⚠️ Error silencioso descargando {id_ev}: {e}")
-                        # Ya no agregamos archivos .txt con errores al ZIP, solo lo saltamos.
 
         zip_buffer.seek(0)
         fecha_str = ahora_ecuador().strftime("%Y%m%d_%H%M")
-        
+        registrar_auditoria("BACKUP_MULTIMEDIA", "Admin descargó respaldo multimedia ZIP", admin_user["cedula"])
+
         return StreamingResponse(
-            zip_buffer, 
-            media_type="application/zip", 
+            zip_buffer,
+            media_type="application/zip",
             headers={"Content-Disposition": f"attachment; filename=multimedia_limpio_{fecha_str}.zip"}
         )
 
     except Exception as e:
         print(f"❌ Error crítico multimedia: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-from urllib.parse import urlparse
-import re
-import os
+        return JSONResponse({"error": "Error interno generando respaldo multimedia."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
 
 @app.post("/optimizar_sistema")
-async def optimizar_sistema(tipo: str = "full"):
-    """
-    V8.3 - Mantenimiento con manejo de errores y VACUUM en conexión independiente.
-    """
+async def optimizar_sistema(tipo: str = "full", admin_user: dict = Depends(require_admin)):
+    """Mantenimiento con control de acceso Admin, borrado real en B2 y sin fuga de tracebacks."""
     conn = None
     try:
         conn = get_db_connection()
         if not conn:
-            return JSONResponse(
-                status_code=500,
-                content={"status": "error", "mensaje": "No se pudo conectar a la base de datos"}
-            )
+            return JSONResponse(status_code=500, content={"status": "error", "mensaje": "No se pudo conectar a la base de datos"})
         c = conn.cursor(cursor_factory=RealDictCursor)
         mensaje_resultado = []
 
@@ -1969,11 +2175,10 @@ async def optimizar_sistema(tipo: str = "full"):
                     elim_locales += 1
                     continue
                 existe = True
-                if "backblazeb2.com" in url and s3_client:
+                key = extraer_key_b2(url)
+                if key and s3_client:
                     try:
-                        if f"/file/{BUCKET_NAME}/" in url:
-                            key = url.split(f"/file/{BUCKET_NAME}/")[1]
-                            s3_client.head_object(Bucket=BUCKET_NAME, Key=key)
+                        s3_client.head_object(Bucket=BUCKET_NAME, Key=key)
                     except Exception as e:
                         if "404" in str(e) or "Not Found" in str(e):
                             existe = False
@@ -1986,43 +2191,41 @@ async def optimizar_sistema(tipo: str = "full"):
                 mensaje_resultado.append(f"Se eliminaron {elim_huerfanos} archivos huérfanos.")
             conn.commit()
 
-                # ========== 3. PENDIENTES ==========
         if tipo in ["full", "pendientes"]:
             print("🧹 [3/4] Eliminando pendientes...")
-            # Usamos nombres en minúsculas para coincidir con RealDictCursor
             c.execute("SELECT id, url_archivo, hash FROM Evidencias WHERE ci_estudiante = 'PENDIENTE'")
             pendientes = c.fetchall()
             eliminados = 0
+            ids_pendientes = []
             for row in pendientes:
                 ev_id = row.get('id') or row.get('ID')
                 url = row.get('url_archivo') or row.get('Url_Archivo') or ''
                 file_hash = row.get('hash') or row.get('Hash') or ''
                 if not ev_id:
                     continue
-                # Verificar si hay otros estudiantes con el mismo hash
+                ids_pendientes.append(ev_id)
                 if file_hash:
                     c.execute("SELECT COUNT(*) as total FROM Evidencias WHERE hash = %s AND ci_estudiante != 'PENDIENTE'", (file_hash,))
                     count_res = c.fetchone()
                     total_restantes = count_res.get('total') if count_res else 0
-                    if total_restantes == 0 and url and "backblazeb2.com" in url and s3_client:
+                    key = extraer_key_b2(url)
+                    if total_restantes == 0 and key and s3_client:
                         try:
-                            if f"/file/{BUCKET_NAME}/" in url:
-                                key = url.split(f"/file/{BUCKET_NAME}/")[1]
-                                s3_client.delete_object(Bucket=BUCKET_NAME, Key=key)
-                                print(f"🗑️ Archivo pendiente eliminado de S3: {key}")
+                            s3_client.delete_object(Bucket=BUCKET_NAME, Key=key)
+                            print(f"🗑️ Archivo pendiente eliminado de S3: {key}")
                         except Exception as e:
                             print(f"⚠️ Error eliminando archivo S3: {e}")
-                c.execute("DELETE FROM Evidencias WHERE id = %s", (ev_id,))
-                eliminados += 1
-            if eliminados:
-                # Eliminar solicitudes que referencien a estas evidencias (ahora huérfanas)
-                c.execute("DELETE FROM Solicitudes WHERE Id_Evidencia IN (SELECT id FROM Evidencias WHERE ci_estudiante = 'PENDIENTE')")
+
+            if ids_pendientes:
+                placeholders = ','.join(['%s'] * len(ids_pendientes))
+                c.execute(f"DELETE FROM Solicitudes WHERE Id_Evidencia IN ({placeholders})", tuple(ids_pendientes))
+                c.execute(f"DELETE FROM Evidencias WHERE id IN ({placeholders})", tuple(ids_pendientes))
+                eliminados = len(ids_pendientes)
                 mensaje_resultado.append(f"Se eliminaron {eliminados} evidencias pendientes y sus archivos S3 (si no estaban en uso).")
             else:
                 mensaje_resultado.append("No se encontraron evidencias pendientes.")
             conn.commit()
 
-        # ========== 4. VACUUM (Conexión independiente) ==========
         if tipo in ["cache", "full"]:
             print("🧹 [4/4] Compactando base de datos...")
             try:
@@ -2037,33 +2240,30 @@ async def optimizar_sistema(tipo: str = "full"):
                 else:
                     mensaje_resultado.append("Advertencia: No se pudo conectar para VACUUM.")
             except Exception as e_vac:
-                mensaje_resultado.append(f"Advertencia: VACUUM falló ({str(e_vac)}).")
+                print(f"⚠️ VACUUM falló: {e_vac}")
+                mensaje_resultado.append("Advertencia: No se pudo compactar la base de datos.")
 
+        registrar_auditoria("MANTENIMIENTO_SISTEMA", f"Admin ejecutó optimización ({tipo})", admin_user["cedula"])
         texto_final = " ".join(mensaje_resultado) if mensaje_resultado else "Sistema optimizado. Todo limpio."
         return JSONResponse({"status": "ok", "mensaje": texto_final})
 
     except Exception as e:
         import traceback
-        error_detalle = traceback.format_exc()
-        print(f"❌ Error en mantenimiento: {error_detalle}")
+        print(f"❌ Error en mantenimiento: {traceback.format_exc()}")
         if conn:
             try:
                 conn.rollback()
-            except:
+            except Exception:
                 pass
         return JSONResponse(
             status_code=500,
-            content={
-                "status": "error",
-                "mensaje": str(e),
-                "detalle": error_detalle
-            }
+            content={"status": "error", "mensaje": "Error interno durante el mantenimiento del sistema."}
         )
     finally:
         if conn:
             try:
                 conn.close()
-            except:
+            except Exception:
                 pass
     
 # =========================================================================
@@ -2071,7 +2271,7 @@ async def optimizar_sistema(tipo: str = "full"):
 # =========================================================================
 
 @app.get("/estadisticas_almacenamiento")
-def estadisticas_almacenamiento():
+def estadisticas_almacenamiento(admin_user: dict = Depends(require_admin)):
     conn = None
     try:
         conn = get_db_connection()
@@ -2079,14 +2279,12 @@ def estadisticas_almacenamiento():
             return JSONResponse(status_code=500, content={"error": "No se pudo conectar a la BD"})
         c = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 1. Usuarios activos (excluyendo admin, asegurando tipo entero)
         c.execute("SELECT COUNT(*) as total FROM Usuarios WHERE CAST(Tipo AS INTEGER) != 0")
         row_u = c.fetchone()
         usuarios_activos = row_u['total'] if row_u else 0
 
-        # 2. Evidencias totales y desglose exacto
         c.execute("""
-            SELECT 
+            SELECT
                 COUNT(CASE WHEN Tipo_Archivo != 'referencia' THEN 1 END) as total_academicas,
                 COUNT(CASE WHEN Tipo_Archivo = 'imagen' THEN 1 END) as fotos,
                 COUNT(CASE WHEN Tipo_Archivo = 'video' THEN 1 END) as videos,
@@ -2096,15 +2294,12 @@ def estadisticas_almacenamiento():
             FROM Evidencias
         """)
         stats_ev = c.fetchone() or {}
-        
-        # 3. Solicitudes pendientes
+
         c.execute("SELECT COUNT(*) as total FROM Solicitudes WHERE UPPER(Estado) = 'PENDIENTE'")
         row_s = c.fetchone()
         solicitudes_pendientes = row_s['total'] if row_s else 0
-        
-        # Lectura a prueba de fallos (Soporta mayúsculas y minúsculas de Postgres)
+
         total_evidencias_academicas = stats_ev.get('total_academicas') or stats_ev.get('TOTAL_ACADEMICAS') or 0
-        
         desglose = {
             "fotos": stats_ev.get('fotos') or stats_ev.get('FOTOS') or 0,
             "videos": stats_ev.get('videos') or stats_ev.get('VIDEOS') or 0,
@@ -2112,11 +2307,9 @@ def estadisticas_almacenamiento():
             "referencias": stats_ev.get('referencias') or stats_ev.get('REFERENCIAS') or 0
         }
         desglose["total"] = desglose["fotos"] + desglose["videos"] + desglose["documentos"] + desglose["referencias"]
-        
+
         total_kb = float(stats_ev.get('total_kb') or stats_ev.get('TOTAL_KB') or 0.0)
         gb_usados = total_kb / (1024 * 1024)
-
-        # 4. Costos estimados
         costo_storage = gb_usados * 0.023
         costo_ia = desglose['total'] * 0.001
 
@@ -2137,58 +2330,56 @@ def estadisticas_almacenamiento():
     except Exception as e:
         import traceback
         print(f"❌ Error 500 en dashboard: {traceback.format_exc()}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
+        return JSONResponse(status_code=500, content={"error": "Error interno consultando estadísticas."})
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
 
 @app.get("/datos_graficos_dashboard")
-async def datos_graficos_dashboard():
-    conn = None # <--- 1. Inicializar
+async def datos_graficos_dashboard(admin_user: dict = Depends(require_admin)):
+    conn = None
     try:
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse(status_code=500, content={"error": "Error de conexión a BD"})
         c = conn.cursor()
-        
-        # 1. Evolución de registros por mes (TO_CHAR en lugar de strftime)
+
         c.execute("""
             SELECT TO_CHAR(Fecha_Registro, 'YYYY-MM') as mes,
                    COUNT(*) as cantidad
-            FROM Usuarios 
+            FROM Usuarios
             WHERE Fecha_Registro IS NOT NULL
             GROUP BY mes
             ORDER BY mes DESC
             LIMIT 12
         """)
         evolucion_usuarios = [dict(row) for row in c.fetchall()]
-        
-        # 2. Distribución de tipos de archivo
+
         c.execute("""
             SELECT Tipo_Archivo, COUNT(*) as cantidad
             FROM Evidencias
             GROUP BY Tipo_Archivo
         """)
         distribucion_archivos = [dict(row) for row in c.fetchall()]
-        
-        # 3. Solicitudes por estado
+
         c.execute("""
             SELECT Estado, COUNT(*) as cantidad
             FROM Solicitudes
             GROUP BY Estado
         """)
         solicitudes_estado = [dict(row) for row in c.fetchall()]
-        
-        # 4. Top 5 estudiantes
+
         c.execute("""
             SELECT u.Nombre, u.Apellido, u.CI, COUNT(e.id) as total
             FROM Usuarios u
             LEFT JOIN Evidencias e ON u.CI = e.CI_Estudiante
             WHERE u.Tipo = 1
-            GROUP BY u.CI
+            GROUP BY u.CI, u.Nombre, u.Apellido
             ORDER BY total DESC
             LIMIT 5
         """)
         top_estudiantes = [dict(row) for row in c.fetchall()]
-        
-        # 5. Actividad por hora (TO_CHAR y sintaxis de intervalo Postgres)
+
         c.execute("""
             SELECT TO_CHAR(Fecha, 'HH24') as hora,
                    COUNT(*) as actividades
@@ -2198,7 +2389,7 @@ async def datos_graficos_dashboard():
             ORDER BY hora
         """)
         actividad_horaria = [dict(row) for row in c.fetchall()]
-        
+
         return JSONResponse(content={
             "evolucion_usuarios": evolucion_usuarios,
             "distribucion_archivos": distribucion_archivos,
@@ -2207,362 +2398,396 @@ async def datos_graficos_dashboard():
             "actividad_horaria": actividad_horaria,
             "fecha_consulta": ahora_ecuador().isoformat()
         })
-        
+
     except Exception as e:
-        return JSONResponse(content={"error": str(e)})
-    finally: # <--- 3. CERRAR SIEMPRE
-        if conn: conn.close()
+        print(f"❌ Error datos_graficos_dashboard: {e}")
+        return JSONResponse(status_code=500, content={"error": "Error interno generando gráficos."})
+    finally:
+        if conn:
+            conn.close()
 
 # =========================================================================
 # 11. ENDPOINTS DE SOLICITUDES Y GESTIÓN
 # =========================================================================
 @app.get("/obtener_solicitudes")
-def obtener_solicitudes(limit: int = 100):
+def obtener_solicitudes(limit: int = 100, admin_user: dict = Depends(require_admin)):
     conn = None
     try:
+        limit = max(1, min(int(limit), 500))
         conn = get_db_connection()
         if not conn:
             return JSONResponse({"error": "Error de conexión a la base de datos", "status": "error"}, status_code=500)
-            
+
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # --- AUTO-LIMPIEZA DE MÁS DE 24 HORAS ---
-        # Borra solicitudes resueltas cuya fecha de resolución o fecha de creación supere 1 día
         c.execute("""
-            DELETE FROM Solicitudes 
-            WHERE Estado != 'PENDIENTE' 
+            DELETE FROM Solicitudes
+            WHERE Estado != 'PENDIENTE'
             AND COALESCE(Fecha_Resolucion, Fecha) < (NOW() AT TIME ZONE 'America/Guayaquil' - INTERVAL '24 hours')
         """)
         conn.commit()
-        # ----------------------------------------
-        
+
         query = """
-            SELECT 
-                s.*, 
-                e.Url_Archivo, 
+            SELECT
+                s.*,
+                e.Url_Archivo,
                 e.Tipo_Archivo
             FROM Solicitudes s
             LEFT JOIN Evidencias e ON s.Id_Evidencia = e.id
-            ORDER BY s.Fecha DESC 
+            ORDER BY s.Fecha DESC
             LIMIT %s
         """
         c.execute(query, (limit,))
-        solicitudes = c.fetchall()
-        
+        solicitudes = [firmar_fila_evidencia(row) for row in c.fetchall()]
+
         sol_serializables = json.loads(json.dumps(solicitudes, default=str))
         return JSONResponse(sol_serializables)
-        
+
     except Exception as e:
         print(f"❌ Error obteniendo solicitudes: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": "Error interno consultando solicitudes."}, status_code=500)
     finally:
-        if conn: conn.close()
-    
-# =========================================================================
-# 1. ENDPOINTS DE SOLICITUDES (LADO ESTUDIANTE) - ¡ESTO ES LO QUE TE FALTA!
-# =========================================================================
+        if conn:
+            conn.close()
 
 @app.post("/solicitar_recuperacion")
 async def solicitar_recuperacion(
+    request: Request,
     background_tasks: BackgroundTasks,
     cedula: str = Form(...),
     email: Optional[str] = Form(None),
     mensaje: Optional[str] = Form(None),
-    tipo: str = Form("RECUPERACION_CONTRASENA")
+    tipo: str = Form("RECUPERACION_CONTRASENA"),
+    current_user: Optional[dict] = Depends(get_optional_user)
 ):
+    """
+    - RECUPERACION_CONTRASENA: público con rate-limit, SIN enumeración de cédulas y SIN permitir sobrescribir el correo institucional.
+    - Otros tipos (SOPORTE_GENERAL): requieren sesión autenticada y usan la cédula del token.
+    """
+    ip_cliente = obtener_ip_cliente(request)
+    rate_limiter.check(f"solicitud_ip:{ip_cliente}", limit=10, window_seconds=600)
+
+    tipo_limpio = (tipo or "RECUPERACION_CONTRASENA").strip().upper()
     conn = None
     try:
+        if tipo_limpio != "RECUPERACION_CONTRASENA":
+            if not current_user:
+                raise HTTPException(status_code=401, detail="Autenticación requerida para enviar solicitudes de soporte.")
+            cedula_limpia = current_user["cedula"]
+        else:
+            cedula_limpia = cedula.strip()
+            rate_limiter.check(f"recup_ci:{cedula_limpia}", limit=3, window_seconds=900)
+
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"status": "error", "mensaje": "Servicio temporalmente no disponible."}, status_code=503)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # 1. Buscar al usuario
-        c.execute("SELECT Nombre, Apellido, Email FROM Usuarios WHERE CI=%s", (cedula.strip(),))
+
+        c.execute("SELECT Nombre, Apellido, Email, Tipo, Activo FROM Usuarios WHERE CI=%s", (cedula_limpia,))
         user = c.fetchone()
-        
+
+        if tipo_limpio == "RECUPERACION_CONTRASENA":
+            # Respuesta genérica para evitar enumeración de usuarios
+            respuesta_generica = JSONResponse({
+                "status": "ok",
+                "mensaje": "Si la cédula está registrada, tu solicitud ha sido enviada al administrador."
+            })
+            if not user:
+                return respuesta_generica
+
+            tipo_u = user.get('Tipo') if user.get('Tipo') is not None else user.get('tipo')
+            activo_u = user.get('Activo') if user.get('Activo') is not None else user.get('activo')
+            if (tipo_u is not None and int(tipo_u) == 0) or (activo_u is not None and int(activo_u) == 0):
+                # No permitir recuperación web de cuentas Admin ni cuentas desactivadas
+                registrar_auditoria("RECUPERACION_BLOQUEADA", f"Intento de recuperación bloqueado para CI: {cedula_limpia}", "Sistema", ip_cliente)
+                return respuesta_generica
+
+            # SEGURIDAD ANTI-SECUESTRO: usar SOLO el correo registrado en BD para el envío real
+            email_registrado = (user.get('email') or user.get('Email') or "").strip()
+            detalle = "RECUPERACION CONTRASENA."
+            if email and email.strip() and email.strip().lower() != email_registrado.lower():
+                detalle += f" (Correo de contacto indicado en formulario: {email.strip()[:120]} — verificar identidad antes de aprobar)."
+            if mensaje:
+                detalle += f" Mensaje: {mensaje.strip()[:500]}"
+
+            c.execute("""
+                INSERT INTO Solicitudes (Tipo, CI_Solicitante, Email, Detalle, Estado, Fecha)
+                VALUES (%s, %s, %s, %s, 'PENDIENTE', %s)
+            """, (tipo_limpio, cedula_limpia, email_registrado or "Sin correo registrado", detalle, ahora_ecuador()))
+            conn.commit()
+            return respuesta_generica
+
+        # Flujo autenticado (SOPORTE_GENERAL, etc.)
         if not user:
-            return JSONResponse({"status": "error", "mensaje": "La cédula no está registrada."})
-            
-        email_final = email if email else user.get('email') or user.get('Email') or "Sin correo"
-        nombre_completo = f"{user.get('nombre') or user.get('Nombre')} {user.get('apellido') or user.get('Apellido')}"
-        
-        detalle = f"{tipo.replace('_', ' ')}. "
-        if mensaje: detalle += f"Mensaje: {mensaje}"
-        
-        # 2. Guardar en Base de Datos (sin enviar correos)
+            return JSONResponse({"status": "error", "mensaje": "Usuario no encontrado."}, status_code=404)
+
+        email_final = (user.get('email') or user.get('Email') or email or "Sin correo").strip()
+        detalle = f"{tipo_limpio.replace('_', ' ')}."
+        if mensaje:
+            detalle += f" Mensaje: {mensaje.strip()[:1000]}"
+
         c.execute("""
             INSERT INTO Solicitudes (Tipo, CI_Solicitante, Email, Detalle, Estado, Fecha)
             VALUES (%s, %s, %s, %s, 'PENDIENTE', %s)
-        """, (tipo, cedula.strip(), email_final, detalle, ahora_ecuador()))
-        
+        """, (tipo_limpio, cedula_limpia, email_final, detalle, ahora_ecuador()))
         conn.commit()
-
         return JSONResponse({"status": "ok", "mensaje": "Solicitud enviada correctamente."})
+
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse({"status": "error", "mensaje": str(e)})
+        if conn:
+            conn.rollback()
+        print(f"❌ Error solicitar_recuperacion: {e}")
+        return JSONResponse({"status": "error", "mensaje": "Error interno al procesar la solicitud."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
 
 @app.post("/solicitar_subida")
 async def solicitar_subida(
-    cedula: str = Form(...),
-    archivo: UploadFile = File(...)
+    cedula: Optional[str] = Form(None),
+    archivo: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user)
 ):
-    """
-    Sube el archivo pero lo deja OCULTO (Estado 0) y crea una solicitud
-    para que el admin lo revise.
-    """
+    """Sube archivo oculto (Estado 0) para revisión del admin; usa siempre la cédula del token JWT."""
     conn = None
     temp_dir = None
     try:
-        # 1. Guardar archivo físico
+        cedula_real = current_user["cedula"]
         temp_dir = tempfile.mkdtemp()
-        path = os.path.join(temp_dir, archivo.filename)
-        with open(path, "wb") as f:
-            shutil.copyfileobj(archivo.file, f)
-            
+        path, nombre_limpio = guardar_upload_seguro(
+            archivo, temp_dir, ALLOWED_EVIDENCE_EXTS, MAX_EVIDENCE_BYTES, solo_imagen=False
+        )
+
         file_hash = calcular_hash(path)
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"status": "error", "mensaje": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 2. Subir a la Nube (S3/Backblaze)
         path_procesado = garantizar_limite_storage(path)
         tamanio_kb = os.path.getsize(path_procesado) / 1024
-        
-        # Nombre único
-        nombre_nube = f"evidencias/pendiente_{int(ahora_ecuador().timestamp())}_{archivo.filename}"
-        url_final = f"/local/{archivo.filename}" # Fallback local
-        
-        if s3_client:
-            s3_client.upload_file(path_procesado, BUCKET_NAME, nombre_nube, ExtraArgs={'ACL': 'public-read'})
-            url_final = f"https://{BUCKET_NAME}.s3.us-east-005.backblazeb2.com/{nombre_nube}"
+        nombre_nube = f"evidencias/pendiente_{int(ahora_ecuador().timestamp())}_{nombre_limpio}"
+        url_final = subir_archivo_b2(path_procesado, nombre_nube)
 
-        # 3. Insertar Evidencia en BD con ESTADO = 0 (Oculta/Pendiente)
-        # Tipo: Determinamos si es imagen o video
-        ext = os.path.splitext(archivo.filename)[1].lower()
-        tipo_archivo = "video" if ext in ['.mp4', '.mov', '.avi'] else "imagen"
+        ext = os.path.splitext(nombre_limpio)[1].lower()
+        tipo_archivo = "video" if ext in ALLOWED_VIDEO_EXTS else ("documento" if ext in ALLOWED_DOC_EXTS else "imagen")
 
         c.execute("""
             INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente)
             VALUES (%s, %s, %s, 0, %s, %s, 0) RETURNING id
-        """, (cedula, url_final, file_hash, tipo_archivo, tamanio_kb))
-        
+        """, (cedula_real, url_final, file_hash, tipo_archivo, tamanio_kb))
         id_evidencia = c.fetchone()['id']
 
-        # 4. Crear la Solicitud para el Admin
-        # Obtenemos nombre para el correo
-        c.execute("SELECT Nombre, Apellido, Email FROM Usuarios WHERE CI=%s", (cedula,))
-        user = c.fetchone()
-        email = user['email'] if user else 'Sin correo'
-        
+        email = current_user.get("email") or "Sin correo"
         c.execute("""
             INSERT INTO Solicitudes (Tipo, CI_Solicitante, Email, Detalle, Id_Evidencia, Estado, Fecha)
             VALUES ('SUBIR_EVIDENCIA', %s, %s, 'Estudiante solicita subir este archivo.', %s, 'PENDIENTE', %s)
-        """, (cedula, email, id_evidencia, ahora_ecuador()))
+        """, (cedula_real, email, id_evidencia, ahora_ecuador()))
 
         conn.commit()
         return JSONResponse({"status": "ok", "mensaje": "Archivo enviado a revisión del administrador."})
 
+    except HTTPException:
+        raise
     except Exception as e:
-        if conn: conn.rollback()
-        return JSONResponse({"status": "error", "mensaje": str(e)})
+        if conn:
+            conn.rollback()
+        print(f"❌ Error solicitar_subida: {e}")
+        return JSONResponse({"status": "error", "mensaje": "Error interno al enviar el archivo."}, status_code=500)
     finally:
-        if conn: conn.close()
-        if temp_dir and os.path.exists(temp_dir): shutil.rmtree(temp_dir)
+        if conn:
+            conn.close()
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 @app.post("/reportar_evidencia")
 async def reportar_evidencia(
     background_tasks: BackgroundTasks,
     id_evidencia: int = Form(...),
     motivo: str = Form(...),
-    cedula: str = Form(...) # ✅ CORREGIDO: Ahora coincide con tu HTML
+    cedula: Optional[str] = Form(None),
+    current_user: dict = Depends(get_current_user)
 ):
     conn = None
     try:
+        cedula_real = current_user["cedula"]
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"status": "error", "mensaje": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # 1. Obtener datos del usuario (para registro interno)
-        c.execute("SELECT * FROM Usuarios WHERE CI = %s", (cedula.strip(),))
-        usuario = c.fetchone()
-        email_usuario = usuario.get('email') if usuario else 'Sin correo'
-        
-        # 2. Crear la Solicitud en la Base de Datos
-        # Esto hace que aparezca en tu Panel de Admin
-        detalle_reporte = f"Reporte de evidencia ID {id_evidencia}. Motivo: {motivo}"
-        
+
+        # Verificar que la evidencia pertenezca al estudiante (prevención de IDOR)
+        if current_user["tipo"] != 0:
+            c.execute("SELECT id FROM Evidencias WHERE id = %s AND CI_Estudiante = %s", (id_evidencia, cedula_real))
+            if not c.fetchone():
+                raise HTTPException(status_code=403, detail="No autorizado para reportar esta evidencia.")
+
+        email_usuario = current_user.get("email") or "Sin correo"
+        detalle_reporte = f"Reporte de evidencia ID {id_evidencia}. Motivo: {motivo.strip()[:500]}"
+
         c.execute("""
             INSERT INTO Solicitudes (Tipo, CI_Solicitante, Email, Detalle, Id_Evidencia, Estado, Fecha)
             VALUES ('REPORTE_EVIDENCIA', %s, %s, %s, %s, 'PENDIENTE', %s)
-        """, (cedula, email_usuario, detalle_reporte, id_evidencia, ahora_ecuador()))
-        
+        """, (cedula_real, email_usuario, detalle_reporte, id_evidencia, ahora_ecuador()))
+
         conn.commit()
-        
-        # ❌ SIN CORREO: Hemos quitado la línea que enviaba emails para evitar SPAM.
-        
         return JSONResponse({"status": "ok", "mensaje": "Reporte enviado al administrador."})
 
+    except HTTPException:
+        raise
     except Exception as e:
-        if conn: conn.rollback()
+        if conn:
+            conn.rollback()
         print(f"Error en reporte: {e}")
-        return JSONResponse({"status": "error", "mensaje": str(e)})
+        return JSONResponse({"status": "error", "mensaje": "Error interno al enviar el reporte."}, status_code=500)
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
 
 @app.get("/obtener_solicitudes_por_cedula")
-async def obtener_solicitudes_por_cedula(cedula: str):
-    """
-    Obtiene historial y gestiona el AUTOBORRADO DE 1 HORA.
-    Lógica:
-    1. Si ya pasaron 60 min desde 'Fecha_Visto', se borra automáticamente.
-    2. Si es nueva (Fecha_Visto es NULL) y ya está RESUELTA, le ponemos la hora actual (empieza el temporizador).
-    3. Devuelve las que quedan.
-    """
+async def obtener_solicitudes_por_cedula(
+    cedula: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Obtiene historial del estudiante autenticado (impide leer solicitudes de otros)."""
+    cedula_solicitada = cedula.strip()
+    if current_user["tipo"] != 0 and cedula_solicitada != current_user["cedula"]:
+        raise HTTPException(status_code=403, detail="No autorizado para ver solicitudes de otro usuario.")
+
     conn = None
     try:
         conn = get_db_connection()
-        # Usamos cursor para evitar errores en Postgres
+        if not conn:
+            return JSONResponse([], status_code=503)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        cedula = cedula.strip()
 
-        # --- A) LIMPIEZA AUTOMÁTICA (El temporizador de 1 hora) ---
-        # Borra solicitudes que NO son pendientes y que fueron vistas hace más de 1 hora
         c.execute("""
-            DELETE FROM Solicitudes 
-            WHERE CI_Solicitante = %s 
-            AND Estado != 'PENDIENTE' 
-            AND Fecha_Visto IS NOT NULL 
+            DELETE FROM Solicitudes
+            WHERE CI_Solicitante = %s
+            AND Estado != 'PENDIENTE'
+            AND Fecha_Visto IS NOT NULL
             AND Fecha_Visto < (NOW() AT TIME ZONE 'America/Guayaquil' - INTERVAL '1 hour')
-        """, (cedula,))
-        
-        filas_borradas = c.rowcount
-        if filas_borradas > 0:
-            print(f"🧹 Auto-limpieza: Se borraron {filas_borradas} notificaciones antiguas de {cedula}")
+        """, (cedula_solicitada,))
 
-        # --- B) MARCAR COMO VISTAS (Iniciar el temporizador) ---
-        # Si el estudiante está viendo esto ahora, marcamos la hora actual
-        # Solo para las que ya están resueltas (APROBADA/RECHAZADA) y no tenían fecha
         c.execute("""
-            UPDATE Solicitudes 
+            UPDATE Solicitudes
             SET Fecha_Visto = (NOW() AT TIME ZONE 'America/Guayaquil')
-            WHERE CI_Solicitante = %s 
-            AND Estado != 'PENDIENTE' 
+            WHERE CI_Solicitante = %s
+            AND Estado != 'PENDIENTE'
             AND Fecha_Visto IS NULL
-        """, (cedula,))
-        
-        conn.commit() # Guardamos los cambios de limpieza y marcado
+        """, (cedula_solicitada,))
 
-        # --- C) DEVOLVER LAS QUE QUEDAN ---
+        conn.commit()
+
         c.execute("""
-            SELECT * FROM Solicitudes 
-            WHERE CI_Solicitante = %s 
+            SELECT * FROM Solicitudes
+            WHERE CI_Solicitante = %s
             ORDER BY Fecha DESC
-        """, (cedula,))
-        
+        """, (cedula_solicitada,))
         rows = c.fetchall()
-        # Convertimos fechas a formato JSON seguro
         return JSONResponse(jsonable_encoder(rows))
 
     except Exception as e:
         print(f"❌ Error historial estudiante: {e}")
         return JSONResponse([])
     finally:
-        if conn: conn.close()
-
-# =========================================================================
-# AQUI DEBERÍA SEGUIR TU FUNCIÓN @app.post("/gestionar_solicitud") ...
-# =========================================================================
+        if conn:
+            conn.close()
 
 @app.post("/gestionar_solicitud")
 async def gestionar_solicitud(
     background_tasks: BackgroundTasks,
     id_solicitud: int = Form(...),
-    accion: str = Form(...),  # 'APROBADA' o 'RECHAZADA'
+    accion: str = Form(...),
     mensaje: str = Form(...),
-    id_admin: str = Form("Administrador")
+    id_admin: Optional[str] = Form(None),
+    admin_user: dict = Depends(require_admin)
 ):
     conn = None
     try:
-        print(f"📥 Gestionando solicitud {id_solicitud} - Acción: {accion}")
+        accion_limpia = accion.strip().upper()
+        if accion_limpia not in ("APROBADA", "RECHAZADA"):
+            return JSONResponse({"status": "error", "mensaje": "Acción inválida."}, status_code=400)
+
+        admin_nombre = admin_user.get("nombre_completo") or admin_user["cedula"]
+        print(f"📥 Gestionando solicitud {id_solicitud} - Acción: {accion_limpia}")
         conn = get_db_connection()
         if not conn:
             return JSONResponse({"status": "error", "mensaje": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 1. Obtener datos de la solicitud
         c.execute("SELECT * FROM Solicitudes WHERE ID = %s", (id_solicitud,))
         sol = c.fetchone()
         if not sol:
-            return JSONResponse({"status": "error", "mensaje": "Solicitud no encontrada"})
+            return JSONResponse({"status": "error", "mensaje": "Solicitud no encontrada"}, status_code=404)
 
         tipo = sol.get('tipo') or sol.get('Tipo')
         id_evidencia = sol.get('id_evidencia') or sol.get('Id_Evidencia')
-        email_usuario = sol.get('email') or sol.get('Email')
-
-        # ---------------------------------------------------------
-        # 2. LÓGICA DE GESTIÓN
-        # ---------------------------------------------------------
 
         if tipo == 'REPORTE_EVIDENCIA':
-            if accion == 'APROBADA' and id_evidencia:
+            if accion_limpia == 'APROBADA' and id_evidencia:
                 c.execute("SELECT Url_Archivo, Hash FROM Evidencias WHERE id = %s", (id_evidencia,))
                 ev_data = c.fetchone()
                 if ev_data:
-                    # Eliminar el registro de la evidencia
                     c.execute("DELETE FROM Evidencias WHERE id = %s", (id_evidencia,))
-                    print(f"✅ Evidencia {id_evidencia} eliminada del perfil del usuario.")
-                    
                     file_hash = ev_data.get('Hash') or ev_data.get('hash')
                     url = ev_data.get('Url_Archivo') or ev_data.get('url_archivo')
-                    
-                    # Contar si otros estudiantes usan el mismo hash
+
                     c.execute("SELECT COUNT(*) as total FROM Evidencias WHERE Hash = %s", (file_hash,))
                     count_res = c.fetchone()
                     total_restantes = count_res['total'] if count_res else 0
-                    
-                    # Si ya nadie usa el archivo, borrarlo de S3
-                    if total_restantes == 0 and url and s3_client and BUCKET_NAME and "backblazeb2.com" in url:
+
+                    file_key = extraer_key_b2(url)
+                    if total_restantes == 0 and file_key and s3_client and BUCKET_NAME:
                         try:
-                            if f"/file/{BUCKET_NAME}/" in url:
-                                file_key = url.split(f"/file/{BUCKET_NAME}/")[1]
-                                s3_client.delete_object(Bucket=BUCKET_NAME, Key=file_key)
-                                print(f"🗑️ Archivo físico eliminado de la nube: {file_key}")
+                            s3_client.delete_object(Bucket=BUCKET_NAME, Key=file_key)
+                            print(f"🗑️ Archivo físico eliminado de la nube: {file_key}")
                         except Exception as e:
                             print(f"⚠️ Error borrando de S3: {e}")
 
         elif tipo == 'SUBIR_EVIDENCIA':
-            if accion == 'APROBADA' and id_evidencia:
+            if accion_limpia == 'APROBADA' and id_evidencia:
                 c.execute("UPDATE Evidencias SET Estado = 1 WHERE id = %s", (id_evidencia,))
-            elif accion == 'RECHAZADA' and id_evidencia:
+            elif accion_limpia == 'RECHAZADA' and id_evidencia:
                 c.execute("SELECT Url_Archivo FROM Evidencias WHERE id = %s", (id_evidencia,))
                 ev_data = c.fetchone()
                 if ev_data:
-                    url = ev_data.get('Url_Archivo')
-                    if url and s3_client and BUCKET_NAME and f"/file/{BUCKET_NAME}/" in url:
+                    url = ev_data.get('Url_Archivo') or ev_data.get('url_archivo')
+                    key = extraer_key_b2(url)
+                    if key and s3_client and BUCKET_NAME:
                         try:
-                            key = url.split(f"/file/{BUCKET_NAME}/")[1]
                             s3_client.delete_object(Bucket=BUCKET_NAME, Key=key)
-                        except:
+                        except Exception:
                             pass
                 c.execute("DELETE FROM Evidencias WHERE id = %s", (id_evidencia,))
 
         elif tipo == 'RECUPERACION_CONTRASENA':
-            if accion == 'APROBADA':
-                if not mensaje or len(mensaje) < 6:
-                    return JSONResponse({"status": "error", "mensaje": "La nueva contraseña debe tener al menos 6 caracteres."})
-                
-                # 1. Extraer correctamente la cédula del solicitante desde la tabla Solicitudes
-                ci_estudiante = sol.get('ci_solicitante') or sol.get('CI_Solicitante')
-                
-                if not ci_estudiante:
-                    return JSONResponse({"status": "error", "mensaje": "No se encontró la cédula del estudiante asociado a esta solicitud."})
+            if accion_limpia == 'APROBADA':
+                if not mensaje or len(mensaje.strip()) < 6:
+                    return JSONResponse({"status": "error", "mensaje": "La nueva contraseña debe tener al menos 6 caracteres."}, status_code=400)
 
-                # 2. Encriptar y actualizar la contraseña en la Base de Datos
-                nuevo_hash = get_password_hash(mensaje)
+                ci_estudiante = sol.get('ci_solicitante') or sol.get('CI_Solicitante')
+                if not ci_estudiante:
+                    return JSONResponse({"status": "error", "mensaje": "No se encontró la cédula del estudiante asociado."}, status_code=400)
+
+                # SEGURIDAD: impedir restablecer cuentas Admin (Tipo=0) y usar solo correo oficial en BD
+                c.execute("SELECT Tipo, Email FROM Usuarios WHERE CI = %s", (ci_estudiante,))
+                target_u = c.fetchone()
+                if not target_u:
+                    return JSONResponse({"status": "error", "mensaje": "El usuario ya no existe."}, status_code=404)
+                target_tipo = target_u.get('Tipo') if target_u.get('Tipo') is not None else target_u.get('tipo')
+                if target_tipo is not None and int(target_tipo) == 0:
+                    return JSONResponse(
+                        {"status": "error", "mensaje": "⛔ Por seguridad, las contraseñas de Administrador no pueden restablecerse por solicitudes."},
+                        status_code=403
+                    )
+
+                email_oficial = (target_u.get('Email') or target_u.get('email') or "").strip()
+                nuevo_hash = get_password_hash(mensaje.strip())
                 c.execute("UPDATE Usuarios SET Password = %s WHERE CI = %s", (nuevo_hash, ci_estudiante))
-                print(f"✅ Contraseña actualizada en BD para el estudiante con CI: {ci_estudiante}")
-                
-                # 3. Enviar Correo al estudiante con la nueva clave temporal
+
+                clave_escapada = html.escape(mensaje.strip())
                 asunto = "🔐 Recuperación de Acceso - U.E. Despertar"
                 cuerpo = f"""
                 <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 10px; overflow: hidden;">
@@ -2574,48 +2799,39 @@ async def gestionar_solicitud(
                         <p style="font-size: 16px; color: #333;">El administrador ha procesado tu solicitud de acceso.</p>
                         <div style="background-color: white; padding: 15px; border-radius: 8px; border: 2px dashed #2E8B57; margin: 25px 0;">
                             <p style="font-size: 14px; color: #666; margin-bottom: 5px;">Tu nueva contraseña temporal es:</p>
-                            <h1 style="color: #6A0DAD; font-family: monospace; letter-spacing: 2px; margin: 0;">{mensaje}</h1>
+                            <h1 style="color: #6A0DAD; font-family: monospace; letter-spacing: 2px; margin: 0;">{clave_escapada}</h1>
                         </div>
-                        <p style="font-size: 14px; color: #888;">Por seguridad, te recomendamos cambiarla desde el panel una vez que inicies sesión.</p>
+                        <p style="font-size: 14px; color: #888;">Por seguridad, te recomendamos cambiarla una vez que inicies sesión.</p>
                     </div>
                 </div>
                 """
-                if email_usuario and '@' in email_usuario:
-                    background_tasks.add_task(enviar_correo_real, email_usuario, asunto, cuerpo, True)
-                
-                # Ajustar mensaje de auditoría interna
-                mensaje = "Contraseña restablecida y enviada por correo al estudiante."
+                if email_oficial and '@' in email_oficial:
+                    background_tasks.add_task(enviar_correo_real, email_oficial, asunto, cuerpo, True)
+                    mensaje = "Contraseña restablecida y enviada al correo institucional registrado."
+                else:
+                    mensaje = "Contraseña restablecida (el estudiante no tiene correo institucional registrado; entregar personalmente)."
 
-        # ---------------------------------------------------------
-        # 3. ACTUALIZAR ESTADO DE LA SOLICITUD (SIEMPRE)
-        # ---------------------------------------------------------
         c.execute("""
-            UPDATE Solicitudes 
+            UPDATE Solicitudes
             SET Estado = %s, Respuesta = %s, Resuelto_Por = %s, Fecha_Resolucion = %s
             WHERE ID = %s
-        """, (accion, mensaje, id_admin, ahora_ecuador(), id_solicitud))
+        """, (accion_limpia, mensaje, admin_nombre, ahora_ecuador(), id_solicitud))
 
-        tipo_sol = sol.get('tipo') or sol.get('Tipo')
         registrar_auditoria(
             "GESTION_SOLICITUD",
-            f"Admin {accion} la solicitud de {tipo_sol} con respuesta: '{mensaje}'",
-            id_admin
+            f"Admin {accion_limpia} la solicitud {id_solicitud} ({tipo})",
+            admin_user["cedula"]
         )
 
         conn.commit()
-        print(f"✅ Solicitud {id_solicitud} procesada correctamente.")
         return JSONResponse({"status": "ok", "mensaje": "Acción ejecutada correctamente."})
 
     except Exception as e:
         import traceback
-        error_detalle = traceback.format_exc()
-        print(f"❌ Error en gestionar_solicitud: {error_detalle}")
+        print(f"❌ Error en gestionar_solicitud: {traceback.format_exc()}")
         if conn:
             conn.rollback()
-        return JSONResponse(
-            status_code=500,
-            content={"status": "error", "mensaje": str(e), "detalle": error_detalle}
-        )
+        return JSONResponse(status_code=500, content={"status": "error", "mensaje": "Error interno al gestionar la solicitud."})
     finally:
         if conn:
             conn.close()
@@ -2625,63 +2841,61 @@ async def gestionar_solicitud(
 # =========================================================================
 
 @app.get("/obtener_logs")
-def obtener_logs():
+def obtener_logs(admin_user: dict = Depends(require_admin)):
+    conn = None
     try:
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse([], status_code=503)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # ✅ AUMENTAMOS EL LÍMITE A 5000 (Suficiente para meses de historial)
-        # Si pones sin límite (quitas el LIMIT), podría ponerse lento si tienes 1 millón de registros.
-        # 5000 es un buen equilibrio.
         c.execute("SELECT * FROM Auditoria ORDER BY Fecha DESC LIMIT 5000")
-        
         logs = c.fetchall()
-        conn.close()
-        
-        # Convertir a JSON seguro
         logs_serializables = json.loads(json.dumps(logs, default=str))
-        
         return JSONResponse(logs_serializables)
     except Exception as e:
         print(f"Error logs: {e}")
         return JSONResponse([])
-    
+    finally:
+        if conn:
+            conn.close()
+
 # =========================================================================
-# 13. ENDPOINTS EXISTENTES MANTENIDOS
+# 13. ENDPOINTS EXISTENTES MANTENIDOS (CON CONTROL DE ACCESO)
 # =========================================================================
 
 @app.get("/listar_usuarios")
-def listar_usuarios():
-    """Versión OPTIMIZADA: Lista usuarios rápidamente"""
+def listar_usuarios(admin_user: dict = Depends(require_admin)):
+    """Lista usuarios registrados (solo Admin)."""
+    conn = None
     try:
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # Traemos solo los campos necesarios, ordenados alfabéticamente
         c.execute("""
-        SELECT ID, Nombre, Apellido, CI, Tipo, Foto, Activo, Email, Telefono 
-        FROM Usuarios 
-        ORDER BY Nombre ASC, Apellido ASC
-    """)
-        usuarios = c.fetchall()
-        conn.close()
-        
-        # Serialización segura de fechas y datos
+            SELECT ID, Nombre, Apellido, CI, Tipo, Foto, Activo, Email, Telefono
+            FROM Usuarios
+            ORDER BY Nombre ASC, Apellido ASC
+        """)
+        usuarios = [firmar_fila_usuario(row) for row in c.fetchall()]
         return JSONResponse(json.loads(json.dumps(usuarios, default=str)))
-        
     except Exception as e:
         print(f"❌ Error listando usuarios: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
-    
+        return JSONResponse({"error": "Error interno listando usuarios."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
+
 @app.get("/resumen_estudiantes_con_evidencias")
-def resumen_estudiantes():
+def resumen_estudiantes(admin_user: dict = Depends(require_admin)):
+    conn = None
     try:
         conn = get_db_connection()
-        c = conn.cursor()
-        
-        # Consulta segura filtrando solo evidencias aprobadas (Estado = 1)
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
+        c = conn.cursor(cursor_factory=RealDictCursor)
         query = """
-            SELECT 
+            SELECT
                 u.Nombre, u.Apellido, u.CI, u.Foto,
                 COUNT(e.id) as total_evidencias,
                 COALESCE(SUM(e.Tamanio_KB), 0) as total_kb
@@ -2692,100 +2906,84 @@ def resumen_estudiantes():
             ORDER BY u.Nombre ASC, u.Apellido ASC
         """
         c.execute(query)
-        data = c.fetchall()
-        conn.close()
-        
-        # ✅ CORRECCIÓN: Convertir fechas y datos raros a texto
-        import json
+        data = [firmar_fila_usuario(row) for row in c.fetchall()]
         data_serializable = json.loads(json.dumps(data, default=str))
-        
         return JSONResponse(data_serializable)
     except Exception as e:
         print(f"❌ Error resumen: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
-    
+        return JSONResponse({"error": "Error interno generando resumen."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
+
 @app.get("/todas_evidencias")
-def todas_evidencias(cedula: str):
+def todas_evidencias(cedula: str, admin_user: dict = Depends(require_admin)):
+    conn = None
     try:
         conn = get_db_connection()
-        c = conn.cursor()
-        # Buscamos por la cédula del estudiante (solo las aprobadas)
-        c.execute("SELECT * FROM Evidencias WHERE CI_Estudiante = %s AND Estado = 1 ORDER BY id DESC", (cedula,))
-        evs = c.fetchall()
-        conn.close()
-        
-        # ✅ CORRECCIÓN: Convertir fechas a texto para que no falle
-        import json
+        if not conn:
+            return JSONResponse([], status_code=503)
+        c = conn.cursor(cursor_factory=RealDictCursor)
+        c.execute("SELECT * FROM Evidencias WHERE CI_Estudiante = %s AND Estado = 1 ORDER BY id DESC", (cedula.strip(),))
+        evs = [firmar_fila_evidencia(row) for row in c.fetchall()]
         evs_serializables = json.loads(json.dumps(evs, default=str))
-        
         return JSONResponse(evs_serializables)
     except Exception as e:
         print(f"❌ Error evidencias estudiante: {e}")
         return JSONResponse([])
+    finally:
+        if conn:
+            conn.close()
 
 @app.delete("/eliminar_evidencia/{id}")
-async def eliminar_evidencia(id: int, admin_cedula: str = Form(...)): # 1. Pedir quién es
+async def eliminar_evidencia(
+    id: int,
+    admin_cedula: Optional[str] = Form(None),
+    admin_user: dict = Depends(require_admin)
+):
     conn = None
     try:
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        admin_cedula = admin_cedula.strip() # Limpiamos espacios ocultos
-        
-        # 2. Verificar que sea Admin
-        c.execute("SELECT Tipo FROM Usuarios WHERE CI = %s", (admin_cedula,))
-        admin = c.fetchone()
-        
-        if not admin:
-             return JSONResponse({"error": "Credenciales inválidas o sesión expirada"}, status_code=403)
 
-        # Leer el rol de forma segura y FORZAR a que sea un número entero
-        tipo_admin = admin.get('Tipo') if admin.get('Tipo') is not None else admin.get('tipo')
-        try:
-            tipo_admin = int(tipo_admin)
-        except:
-            tipo_admin = -1
-            
-        if tipo_admin != 0:
-             return JSONResponse({"error": "No autorizado. Solo los administradores pueden borrar archivos."}, status_code=403)
-        
-        # 1. Buscar la evidencia
         c.execute("SELECT * FROM Evidencias WHERE id = %s", (id,))
         evidencia = c.fetchone()
-        
         if not evidencia:
             raise HTTPException(status_code=404, detail="Evidencia no encontrada")
-            
-        # Buscamos la URL con seguridad (mayúsculas o minúsculas)
+
         url = evidencia.get('Url_Archivo') or evidencia.get('url_archivo')
-        
-        # 2. Borrar de la Nube (Si tiene URL válida)
-        if url and s3_client and BUCKET_NAME and "backblazeb2.com" in url:
+        file_hash = evidencia.get('Hash') or evidencia.get('hash')
+        ci_estudiante = evidencia.get('CI_Estudiante') or evidencia.get('ci_estudiante')
+
+        c.execute("DELETE FROM Evidencias WHERE id = %s", (id,))
+
+        # Borrar archivo físico en B2 solo si ningún otro registro usa el mismo hash
+        en_uso_por_otros = 0
+        if file_hash:
+            c.execute("SELECT COUNT(*) as total FROM Evidencias WHERE Hash = %s", (file_hash,))
+            cnt = c.fetchone()
+            en_uso_por_otros = cnt['total'] if cnt else 0
+
+        file_key = extraer_key_b2(url)
+        if en_uso_por_otros == 0 and file_key and s3_client and BUCKET_NAME:
             try:
-                # Extraer la clave del archivo
-                partes = url.split(f"/file/{BUCKET_NAME}/")
-                if len(partes) > 1:
-                    file_key = partes[1]
-                    print(f"🗑️ Eliminando de B2: {file_key}")
-                    s3_client.delete_object(Bucket=BUCKET_NAME, Key=file_key)
+                print(f"🗑️ Eliminando de B2: {file_key}")
+                s3_client.delete_object(Bucket=BUCKET_NAME, Key=file_key)
             except Exception as e_b2:
                 print(f"⚠️ Alerta: Se borró de BD pero falló en B2: {e_b2}")
 
-        # 3. Borrar de la Base de Datos y hacer Rollback del perfil SI es necesario
-        ci_estudiante = evidencia.get('CI_Estudiante') or evidencia.get('ci_estudiante')
-        
-        c.execute("DELETE FROM Evidencias WHERE id = %s", (id,))
-        
         if url:
-            # Verificar si el usuario estaba usando esta foto como principal
             c.execute("SELECT Foto FROM Usuarios WHERE CI = %s", (ci_estudiante,))
             user_data = c.fetchone()
-            
-            if user_data and (user_data.get('Foto') or user_data.get('foto')) == url:
-                # Buscar otra foto de referencia que le sobre
-                c.execute("SELECT Url_Archivo FROM Evidencias WHERE CI_Estudiante = %s AND Tipo_Archivo = 'referencia' ORDER BY id DESC LIMIT 1", (ci_estudiante,))
+            foto_actual = (user_data.get('Foto') or user_data.get('foto')) if user_data else None
+            if foto_actual and normalizar_url_b2(foto_actual) == normalizar_url_b2(url):
+                c.execute(
+                    "SELECT Url_Archivo FROM Evidencias WHERE CI_Estudiante = %s AND Tipo_Archivo = 'referencia' ORDER BY id DESC LIMIT 1",
+                    (ci_estudiante,)
+                )
                 ref_anterior = c.fetchone()
-                
                 if ref_anterior:
                     nueva_foto = ref_anterior.get('Url_Archivo') or ref_anterior.get('url_archivo')
                     c.execute("UPDATE Usuarios SET Foto = %s WHERE CI = %s", (nueva_foto, ci_estudiante))
@@ -2793,248 +2991,169 @@ async def eliminar_evidencia(id: int, admin_cedula: str = Form(...)): # 1. Pedir
                     c.execute("UPDATE Usuarios SET Foto = '' WHERE CI = %s", (ci_estudiante,))
 
         conn.commit()
-        registrar_auditoria("EVIDENCIA_ELIMINADA", f"Admin eliminó el archivo ID {id}", admin_cedula)
+        registrar_auditoria("EVIDENCIA_ELIMINADA", f"Admin eliminó el archivo ID {id}", admin_user["cedula"])
         return JSONResponse({"mensaje": "Evidencia eliminada correctamente"})
 
-        
+    except HTTPException:
+        raise
     except Exception as e:
+        if conn:
+            conn.rollback()
         print(f"❌ Error CRÍTICO eliminando evidencia {id}: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": "Error interno al eliminar la evidencia."}, status_code=500)
     finally:
-        if conn: conn.close()
-    
-@app.get("/diagnostico_usuario/{cedula}")
-async def diagnostico_usuario(cedula: str):
-    """Diagnóstico completo de un usuario (Versión PostgreSQL)"""
-    try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        
-        # CORRECCIÓN: Usamos information_schema en lugar de PRAGMA
-        c.execute("""
-            SELECT column_name, data_type 
-            FROM information_schema.columns 
-            WHERE table_name = 'usuarios'
-        """)
-        columnas = c.fetchall()
-        
-        # Buscar usuario
-        c.execute("SELECT * FROM Usuarios WHERE CI = %s", (cedula,))
-        usuario = c.fetchone()
-        
-        # Evidencias del usuario
-        c.execute("""
-            SELECT COUNT(*) as total, 
-                   SUM(Tamanio_KB) as total_kb,
-                   Tipo_Archivo,
-                   COUNT(*) as cantidad
-            FROM Evidencias
-            WHERE CI_Estudiante = %s
-            GROUP BY Tipo_Archivo
-        """, (cedula,))
-        estadisticas_evidencias = [dict(r) for r in c.fetchall()]
-        
-        # Solicitudes del usuario
-        c.execute("""
-            SELECT Estado, COUNT(*) as cantidad
-            FROM Solicitudes
-            WHERE CI_Solicitante = %s
-            GROUP BY Estado
-        """, (cedula,))
-        estadisticas_solicitudes = [dict(r) for r in c.fetchall()]
-        
-        conn.close()
-        
-        return JSONResponse(content={
-            "cedula_buscada": cedula,
-            "usuario_encontrado": bool(usuario),
-            "usuario": dict(usuario) if usuario else None,
-            "estructura_tabla": [dict(r) for r in columnas],
-            "estadisticas_evidencias": estadisticas_evidencias,
-            "estadisticas_solicitudes": estadisticas_solicitudes,
-            "fecha_diagnostico": ahora_ecuador().isoformat(),
-            "zona_horaria": "America/Guayaquil (UTC-5)"
-        })
-        
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)})
-
-@app.get("/reset-db")
-async def reset_database():
-    """Reinicia la base de datos (SOLO DESARROLLO)"""
-    try:
-        init_db_completa()
-        return JSONResponse(content={
-            "status": "ok",
-            "mensaje": "Base de datos reinicializada",
-            "fecha": ahora_ecuador().isoformat()
-        })
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)})
-    
-
+        if conn:
+            conn.close()
 
 # =========================================================================
-# 14. ENDPOINTS CORS Y UTILIDADES
-# =========================================================================
-
-@app.get("/cors-debug")
-async def cors_debug():
-    """Endpoint para debug de CORS"""
-    return JSONResponse(content={
-        "message": "CORS Debug Endpoint",
-        "allow_origin": "*",
-        "allow_methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-        "allow_headers": "*",
-        "allow_credentials": "true",
-        "timestamp": ahora_ecuador().isoformat(),
-        "zona_horaria": "America/Guayaquil (UTC-5)"
-    })
-
-# =========================================================================
-# 15. INICIO DE LA APLICACIÓN
+# 14. CONTRASEÑAS Y DESCARGAS SEGURAS
 # =========================================================================
 
 class PasswordRequest(BaseModel):
     cedula: str
     nueva_contrasena: str
-    clave_maestra: Optional[str] = None # Agregamos la Clave Suprema como parámetro opcional
+    clave_maestra: Optional[str] = None
 
 @app.post("/cambiar_contrasena")
-async def cambiar_contrasena(datos: PasswordRequest):
+async def cambiar_contrasena(
+    datos: PasswordRequest,
+    admin_user: dict = Depends(require_admin)
+):
     conn = None
     try:
+        nueva_pass = datos.nueva_contrasena.strip()
+        if len(nueva_pass) < 6:
+            return JSONResponse({"error": "La contraseña debe tener al menos 6 caracteres."}, status_code=400)
+
+        cedula_obj = datos.cedula.strip()
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        c.execute("SELECT Nombre, Apellido, Tipo FROM Usuarios WHERE CI = %s", (datos.cedula,))
+
+        c.execute("SELECT Nombre, Apellido, Tipo FROM Usuarios WHERE CI = %s", (cedula_obj,))
         u = c.fetchone()
-        
         if not u:
             return JSONResponse({"error": "Usuario no encontrado"}, status_code=404)
-            
+
         nombre_usuario = f"{u.get('Nombre') or u.get('nombre')} {u.get('Apellido') or u.get('apellido')}"
         tipo_usuario = u.get('Tipo') if u.get('Tipo') is not None else u.get('tipo')
 
-        # --- PROTECCIÓN ESTRICTA PARA ADMINS ---
         if int(tipo_usuario) == 0:
-            if not datos.clave_maestra or datos.clave_maestra != CLAVE_SUPREMA:
-                return JSONResponse({"error": "⛔ Acceso Denegado: Se requiere la Clave Suprema para cambiar la contraseña de un Administrador."}, status_code=403)
+            if not verificar_clave_suprema(datos.clave_maestra):
+                return JSONResponse(
+                    {"error": "⛔ Acceso Denegado: Se requiere la Clave Suprema para cambiar la contraseña de un Administrador."},
+                    status_code=403
+                )
 
-        # Encriptamos la nueva contraseña antes de actualizar
-        hashed_password = get_password_hash(datos.nueva_contrasena)
-
-        c.execute("UPDATE Usuarios SET Password = %s WHERE CI = %s", (hashed_password, datos.cedula))
+        hashed_password = get_password_hash(nueva_pass)
+        c.execute("UPDATE Usuarios SET Password = %s WHERE CI = %s", (hashed_password, cedula_obj))
         conn.commit()
-        
+
         registrar_auditoria(
-            "CAMBIO_PASSWORD", 
-            f"El Admin cambió la contraseña del usuario: {nombre_usuario} (CI: {datos.cedula})", 
-            "Administrador"
+            "CAMBIO_PASSWORD",
+            f"Admin ({admin_user['cedula']}) cambió la contraseña de: {nombre_usuario} (CI: {cedula_obj})",
+            admin_user["cedula"]
         )
-        
         return JSONResponse({"mensaje": "Contraseña actualizada correctamente"})
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        if conn:
+            conn.rollback()
+        print(f"❌ Error cambiar_contrasena: {e}")
+        return JSONResponse({"error": "Error interno al cambiar contraseña."}, status_code=500)
     finally:
-        if conn: conn.close()
-    
+        if conn:
+            conn.close()
+
 @app.post("/descargar_evidencias_zip")
-async def descargar_evidencias_zip(ids: str = Form(...)):
+async def descargar_evidencias_zip(
+    ids: str = Form(...),
+    current_user: dict = Depends(get_current_user)
+):
+    conn = None
     try:
-        from urllib.parse import unquote # Importante para decodificar URLs
-        
-        lista_ids = ids.split(',')
+        # Validar que todos los IDs sean enteros positivos y acotar cantidad máxima
+        lista_ids = []
+        for raw_id in ids.split(','):
+            raw_id = raw_id.strip()
+            if not raw_id:
+                continue
+            if not raw_id.isdigit():
+                return JSONResponse({"error": "IDs de evidencias inválidos"}, status_code=400)
+            lista_ids.append(int(raw_id))
+
         if not lista_ids:
             return JSONResponse({"error": "No hay IDs"}, status_code=400)
-            
-        conn = get_db_connection()
-        c = conn.cursor(cursor_factory=RealDictCursor)
-        
-        # Consultar archivos
-        # Usamos una consulta segura para obtener solo los IDs solicitados
-        placeholders = ','.join(['%s'] * len(lista_ids))
-        c.execute(f"SELECT id, Url_Archivo FROM Evidencias WHERE id IN ({placeholders})", tuple(lista_ids))
-        resultados = c.fetchall()
-        conn.close()
-        
-        if not resultados:
-            return JSONResponse({"error": "No se encontraron archivos en la base de datos"}, status_code=404)
+        if len(lista_ids) > 100:
+            return JSONResponse({"error": "Máximo 100 evidencias por descarga ZIP."}, status_code=400)
 
-        # Crear ZIP en memoria
+        conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
+        c = conn.cursor(cursor_factory=RealDictCursor)
+
+        placeholders = ','.join(['%s'] * len(lista_ids))
+        if current_user["tipo"] == 0:
+            c.execute(f"SELECT id, Url_Archivo FROM Evidencias WHERE id IN ({placeholders})", tuple(lista_ids))
+        else:
+            # Anti-IDOR: el estudiante solo puede descargar sus propias evidencias aprobadas (no referencias IA)
+            c.execute(
+                f"SELECT id, Url_Archivo FROM Evidencias WHERE id IN ({placeholders}) AND CI_Estudiante = %s AND Estado = 1 AND Tipo_Archivo != 'referencia'",
+                tuple(lista_ids) + (current_user["cedula"],)
+            )
+        resultados = c.fetchall()
+
+        if not resultados:
+            return JSONResponse({"error": "No se encontraron archivos autorizados"}, status_code=404)
+
         zip_buffer = io.BytesIO()
-        
+        base_real = os.path.realpath(BASE_DIR)
+
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
             for item in resultados:
-                # 1. Obtener y limpiar datos
                 raw_url = item.get('Url_Archivo') or item.get('url_archivo') or ""
-                id_ev = item.get('id')
-                
-                if not raw_url: continue
+                id_ev = item.get('id') or item.get('ID')
+                if not raw_url:
+                    continue
 
-                # Decodificar URL (ej: cambia %20 por espacios)
                 url = unquote(raw_url)
-                
-                # Nombre limpio para el archivo dentro del ZIP
-                nombre_base = os.path.basename(url)
-                # Quitamos caracteres que Windows odia
-                nombre_base = "".join([c for c in nombre_base if c.isalnum() or c in "._- "])
+                nombre_base = os.path.basename(url.split("?", 1)[0])
+                nombre_base = "".join([ch for ch in nombre_base if ch.isalnum() or ch in "._- "]) or f"archivo_{id_ev}"
                 nombre_zip = f"evidencia_{id_ev}_{nombre_base}"
-                
+
                 archivo_agregado = False
 
-                # CASO 1: Archivo en Nube (Backblaze/S3)
                 if "backblazeb2.com" in url or "s3" in url:
                     if s3_client and BUCKET_NAME:
                         try:
-                            # Lógica inteligente para encontrar la 'Key' (ruta interna)
-                            file_key = None
-                            
-                            if f"/file/{BUCKET_NAME}/" in url:
-                                file_key = url.split(f"/file/{BUCKET_NAME}/")[1]
-                            elif ".com/" in url:
-                                # Intento secundario de encontrar la ruta después del dominio
-                                file_key = url.split(".com/")[1]
-                            
+                            file_key = extraer_key_b2(raw_url)
                             if file_key:
-                                # Descargar de S3 a memoria
                                 file_obj = s3_client.get_object(Bucket=BUCKET_NAME, Key=file_key)
                                 file_content = file_obj['Body'].read()
                                 zip_file.writestr(nombre_zip, file_content)
                                 archivo_agregado = True
-                            else:
-                                raise Exception("No se pudo extraer la clave del archivo de la URL")
-                                
                         except Exception as e:
                             print(f"⚠️ Error bajando ID {id_ev}: {e}")
-                            # EN LUGAR DE ROMPERSE (ERROR 500), CREAMOS UN TXT DE ERROR
-                            zip_file.writestr(f"ERROR_ID_{id_ev}.txt", f"No se pudo descargar este archivo.\nURL: {url}\nError: {str(e)}")
-                            archivo_agregado = True # Marcamos como procesado para no duplicar lógica
-                
-                # CASO 2: Archivo Local (Fallback)
-                if not archivo_agregado and "/local/" in url:
-                    # Intento de ruta local (si aplica)
-                    try:
-                         # Limpiamos la ruta para buscar en el servidor
-                         local_path = url.replace("/local/", "").lstrip("/")
-                         full_local_path = os.path.join(BASE_DIR, local_path)
-                         
-                         if os.path.exists(full_local_path):
-                             zip_file.write(full_local_path, nombre_zip)
-                         else:
-                             zip_file.writestr(f"MISSING_ID_{id_ev}.txt", "El archivo local no existe en el servidor.")
-                    except Exception as e:
-                        zip_file.writestr(f"ERROR_LOCAL_{id_ev}.txt", str(e))
+                            zip_file.writestr(f"ERROR_ID_{id_ev}.txt", "No se pudo descargar este archivo.")
+                            archivo_agregado = True
 
-        # Finalizar el ZIP
+                if not archivo_agregado and "/local/" in url:
+                    try:
+                        local_path = os.path.basename(url.replace("/local/", "").lstrip("/"))
+                        full_local_path = os.path.realpath(os.path.join(BASE_DIR, local_path))
+                        if full_local_path.startswith(base_real + os.sep) and os.path.isfile(full_local_path):
+                            zip_file.write(full_local_path, nombre_zip)
+                        else:
+                            zip_file.writestr(f"MISSING_ID_{id_ev}.txt", "Archivo no disponible.")
+                    except Exception:
+                        zip_file.writestr(f"ERROR_LOCAL_{id_ev}.txt", "No se pudo acceder al archivo.")
+
         zip_buffer.seek(0)
-        
-        # Nombre del ZIP con fecha
         fecha_str = ahora_ecuador().strftime("%Y%m%d_%H%M")
         nombre_descarga = f"seleccion_evidencias_{fecha_str}.zip"
-        
+
         return StreamingResponse(
-            zip_buffer, 
+            zip_buffer,
             media_type="application/zip",
             headers={
                 "Content-Disposition": f"attachment; filename={nombre_descarga}",
@@ -3044,7 +3163,10 @@ async def descargar_evidencias_zip(ids: str = Form(...)):
 
     except Exception as e:
         print(f"❌ Error CRÍTICO generando ZIP: {e}")
-        return JSONResponse({"error": f"Error interno del servidor: {str(e)}"}, status_code=500)
+        return JSONResponse({"error": "Error interno generando archivo ZIP."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
 
 def limpieza_duplicados_startup():
     """
@@ -3263,29 +3385,39 @@ class ReasignarRequest(BaseModel):
     cedula_destino: str
 
 @app.post("/reasignar_evidencias")
-async def reasignar_evidencias(datos: ReasignarRequest):
-    """
-    V2.0 - Reasignación Multi-Destino adaptada para PostgreSQL:
-    """
+async def reasignar_evidencias(
+    datos: ReasignarRequest,
+    admin_user: dict = Depends(require_admin)
+):
+    """Reasignación Multi-Destino (solo Admin)."""
+    conn = None
     try:
         if not datos.ids or not datos.cedula_destino:
-            return JSONResponse({"error": "Faltan datos"})
-            
-        ids_evidencias = [id.strip() for id in datos.ids.split(',') if id.strip()]
+            return JSONResponse({"error": "Faltan datos"}, status_code=400)
+
+        ids_evidencias = []
+        for raw_id in datos.ids.split(','):
+            raw_id = raw_id.strip()
+            if not raw_id:
+                continue
+            if not raw_id.isdigit():
+                return JSONResponse({"error": "IDs inválidos"}, status_code=400)
+            ids_evidencias.append(int(raw_id))
+
         cedulas_destino = [ced.strip() for ced in datos.cedula_destino.split(',') if ced.strip()]
-        
         if not ids_evidencias or not cedulas_destino:
-             return JSONResponse({"error": "Selección inválida"})
+            return JSONResponse({"error": "Selección inválida"}, status_code=400)
 
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse({"error": "Error de conexión a BD"}, status_code=500)
         c = conn.cursor(cursor_factory=RealDictCursor)
-        
+
         movidos = 0
         clonados = 0
-        
         tupla_ids = tuple(ids_evidencias)
         placeholders = ','.join(['%s'] * len(tupla_ids))
-        
+
         c.execute(f"SELECT * FROM Evidencias WHERE id IN ({placeholders})", tupla_ids)
         evidencias_originales = c.fetchall()
 
@@ -3293,14 +3425,14 @@ async def reasignar_evidencias(datos: ReasignarRequest):
             ev_id = ev.get('id') or ev.get('ID')
             url = ev.get('Url_Archivo') or ev.get('url_archivo')
             hash_arch = ev.get('Hash') or ev.get('hash')
-            estado = ev.get('Estado') or ev.get('estado')
+            estado = ev.get('Estado') if ev.get('Estado') is not None else ev.get('estado')
             tipo = ev.get('Tipo_Archivo') or ev.get('tipo_archivo')
-            peso = ev.get('Tamanio_KB') or ev.get('tamanio_kb')
+            peso = ev.get('Tamanio_KB') if ev.get('Tamanio_KB') is not None else ev.get('tamanio_kb')
 
             primer_destino = cedulas_destino[0]
             c.execute("UPDATE Evidencias SET CI_Estudiante = %s, Asignado_Automaticamente = 0 WHERE id = %s", (primer_destino, ev_id))
             movidos += 1
-            
+
             if len(cedulas_destino) > 1:
                 for otro_destino in cedulas_destino[1:]:
                     c.execute("""
@@ -3310,146 +3442,87 @@ async def reasignar_evidencias(datos: ReasignarRequest):
                     clonados += 1
 
         conn.commit()
-        conn.close()
-        
-        mensaje = f"✅ Archivos asignados correctamente a 1 estudiante."
+        registrar_auditoria("REASIGNAR_EVIDENCIAS", f"Admin reasignó {movidos} evidencia(s) a {len(cedulas_destino)} estudiante(s)", admin_user["cedula"])
+
+        mensaje = "✅ Archivos asignados correctamente a 1 estudiante."
         if clonados > 0:
             mensaje += f" Y se crearon copias de la evidencia para {len(cedulas_destino)-1} estudiantes adicionales."
-        
         return JSONResponse({"mensaje": mensaje})
-        
+
     except Exception as e:
+        if conn:
+            conn.rollback()
         print(f"❌ Error en reasignar_evidencias: {e}")
-        return JSONResponse({"error": str(e)})
-
-# --- ENDPOINT DE EMERGENCIA PARA CORREGIR ADMIN ---
-@app.get("/reparar_admin")
-async def reparar_admin():
-    """Fuerza al usuario 9999999999 a ser Administrador (Tipo 0)"""
-    try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        
-        pass_admin_hash = get_password_hash('admin123')
-        
-        c.execute("SELECT * FROM Usuarios WHERE CI = '9999999999'")
-        user = c.fetchone()
-        
-        if not user:
-            c.execute("""
-                INSERT INTO Usuarios (Nombre, Apellido, CI, Password, Tipo, Activo) 
-                VALUES ('Admin', 'Sistema', '9999999999', %s, 0, 1)
-            """, (pass_admin_hash,))
-            mensaje = "Usuario Admin no existía. CREADO exitosamente."
-        else:
-            c.execute("""
-                UPDATE Usuarios 
-                SET Tipo = 0, Activo = 1, Password = %s 
-                WHERE CI = '9999999999'
-            """, (pass_admin_hash,))
-            mensaje = "Usuario 9999999999 actualizado: ES ADMIN y clave reseteada."
-            
-        conn.commit()
-        conn.close()
-        return JSONResponse({"status": "ok", "mensaje": mensaje})
-        
-    except Exception as e:
-        return JSONResponse({"error": str(e)})
-
-@app.get("/actualizar_tabla_usuarios")
-async def actualizar_tabla_usuarios():
-    try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        
-        comandos = [
-            "ALTER TABLE Usuarios ADD COLUMN IF NOT EXISTS Email TEXT;",
-            "ALTER TABLE Usuarios ADD COLUMN IF NOT EXISTS Telefono TEXT;",
-            "ALTER TABLE Usuarios ADD COLUMN IF NOT EXISTS Fecha_Registro TIMESTAMP DEFAULT NOW();",
-            "ALTER TABLE Usuarios ADD COLUMN IF NOT EXISTS Tema INTEGER DEFAULT 0;"
-        ]
-        
-        for cmd in comandos:
-            c.execute(cmd)
-            
-        conn.commit()
-        conn.close()
-        return {"mensaje": "✅ Base de datos actualizada: Se agregó columna Tema."}
-    except Exception as e:
-        return {"error": str(e)}
-
-@app.get("/actualizar_tabla_solicitudes")
-async def actualizar_tabla_solicitudes():
-    try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("ALTER TABLE Solicitudes ADD COLUMN IF NOT EXISTS Fecha_Visto TIMESTAMP NULL;")
-        conn.commit()
-        conn.close()
-        return {"mensaje": "✅ Tabla Solicitudes actualizada con Fecha_Visto"}
-    except Exception as e:
-        return {"error": str(e)}
-
-@app.get("/migrar_seguridad")
-async def migrar_seguridad():
-    """Encripta todas las contraseñas que están en texto plano."""
-    try:
-        conn = get_db_connection()
-        c = conn.cursor(cursor_factory=RealDictCursor)
-        c.execute("SELECT CI, Password FROM Usuarios")
-        usuarios = c.fetchall()
-        actualizados = 0
-        
-        for u in usuarios:
-            cedula = u['ci'] 
-            password_actual = u['password'] 
-            
-            if password_actual and not password_actual.startswith("$2b$"):
-                nuevo_hash = get_password_hash(password_actual)
-                c.execute("UPDATE Usuarios SET Password = %s WHERE CI = %s", (nuevo_hash, cedula))
-                actualizados += 1
-        
-        conn.commit()
-        conn.close()
-        return JSONResponse({"status": "ok", "mensaje": f"Se han encriptado {actualizados} contraseñas antiguas exitosamente."})
-    except Exception as e:
-        return JSONResponse({"error": str(e)})
+        return JSONResponse({"error": "Error interno al reasignar evidencias."}, status_code=500)
+    finally:
+        if conn:
+            conn.close()
 
 @app.delete("/confirmar_lectura_solicitud/{id_solicitud}")
-async def confirmar_lectura(id_solicitud: int):
+async def confirmar_lectura(
+    id_solicitud: int,
+    current_user: dict = Depends(get_current_user)
+):
+    conn = None
     try:
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse(status_code=500, content={"status": "error", "mensaje": "Error de conexión a BD"})
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM solicitudes WHERE id = %s", (id_solicitud,))
+        if current_user["tipo"] == 0:
+            cursor.execute("DELETE FROM Solicitudes WHERE id = %s", (id_solicitud,))
+        else:
+            cursor.execute(
+                "DELETE FROM Solicitudes WHERE id = %s AND CI_Solicitante = %s",
+                (id_solicitud, current_user["cedula"])
+            )
         conn.commit()
         cursor.close()
-        conn.close()
         return {"status": "ok", "mensaje": "Solicitud eliminada para ahorrar espacio."}
     except Exception as e:
-        return JSONResponse(status_code=500, content={"status": "error", "mensaje": str(e)})
-    
+        if conn:
+            conn.rollback()
+        print(f"❌ Error confirmar_lectura: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "mensaje": "Error interno."})
+    finally:
+        if conn:
+            conn.close()
+
 @app.post("/limpiar_notificaciones_resueltas")
-async def limpiar_notificaciones_resueltas(cedula: str = Form(...)):
+async def limpiar_notificaciones_resueltas(
+    cedula: Optional[str] = Form(None),
+    current_user: dict = Depends(get_current_user)
+):
+    conn = None
     try:
+        cedula_real = current_user["cedula"]
         conn = get_db_connection()
+        if not conn:
+            return JSONResponse(status_code=500, content={"status": "error", "mensaje": "Error de conexión a BD"})
         c = conn.cursor()
-        c.execute("DELETE FROM Solicitudes WHERE CI_Solicitante = %s AND Estado != 'PENDIENTE'", (cedula,))
+        c.execute("DELETE FROM Solicitudes WHERE CI_Solicitante = %s AND Estado != 'PENDIENTE'", (cedula_real,))
         filas_borradas = c.rowcount
         conn.commit()
-        conn.close()
         return {"status": "ok", "mensaje": f"Se eliminaron {filas_borradas} notificaciones antiguas."}
     except Exception as e:
-        return JSONResponse(status_code=500, content={"status": "error", "mensaje": str(e)})
+        if conn:
+            conn.rollback()
+        print(f"❌ Error limpiar_notificaciones_resueltas: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "mensaje": "Error interno."})
+    finally:
+        if conn:
+            conn.close()
 
 @app.post("/agregar_foto_referencia")
 async def agregar_foto_referencia(
     cedula: str = Form(...),
-    foto: UploadFile = File(...)
+    foto: UploadFile = File(...),
+    admin_user: dict = Depends(require_admin)
 ):
     temp_dir = None
     conn = None
     try:
-        import re
+        cedula = cedula.strip()
         conn = get_db_connection()
         if not conn:
             raise HTTPException(status_code=500, detail="Error de conexión a la base de datos")
@@ -3459,58 +3532,65 @@ async def agregar_foto_referencia(
         if not usuario:
             raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
-        nombre_limpio = re.sub(r'[^\w\.\-]', '_', foto.filename)
         temp_dir = tempfile.mkdtemp()
-        path = os.path.join(temp_dir, nombre_limpio)
-        with open(path, "wb") as f:
-            shutil.copyfileobj(foto.file, f)
-        
+        path, nombre_limpio = guardar_upload_seguro(
+            foto, temp_dir, ALLOWED_IMAGE_EXTS, MAX_IMAGE_BYTES, solo_imagen=True
+        )
+
         if not s3_client:
             raise HTTPException(status_code=500, detail="Almacenamiento en nube no disponible.")
-        
+
         timestamp = int(ahora_ecuador().timestamp())
         nombre_nube = f"perfiles/{cedula}_{timestamp}_{nombre_limpio}"
-        s3_client.upload_file(path, BUCKET_NAME, nombre_nube, ExtraArgs={'ACL': 'public-read'})
-        url_foto = f"https://{BUCKET_NAME}.s3.us-east-005.backblazeb2.com/{nombre_nube}"
-        
+        url_foto = subir_archivo_b2(path, nombre_nube)
+
         c.execute("UPDATE Usuarios SET Foto = %s WHERE CI = %s", (url_foto, cedula))
         file_hash = calcular_hash(path)
         tamanio_kb = os.path.getsize(path) / 1024
-        
+
         c.execute("""
             INSERT INTO Evidencias (CI_Estudiante, Url_Archivo, Hash, Estado, Tipo_Archivo, Tamanio_KB, Asignado_Automaticamente)
             VALUES (%s, %s, %s, 1, 'referencia', %s, 0)
         """, (cedula, url_foto, file_hash, tamanio_kb))
-        
+
         conn.commit()
 
-        if rekog and usuario.get('Tipo') == 1:
+        tipo_u = usuario.get('Tipo') if usuario.get('Tipo') is not None else usuario.get('tipo')
+        if rekog and tipo_u is not None and int(tipo_u) == 1:
             try:
-                with open(path, 'rb') as image_file:
-                    image_bytes = image_file.read()
-                rekog.index_faces(
-                    CollectionId=COLLECTION_ID,
-                    Image={'Bytes': image_bytes},
-                    ExternalImageId=cedula,
-                    MaxFaces=1,
-                    QualityFilter='AUTO'
-                )
+                image_bytes = preparar_imagen_aws(path)
+                if image_bytes:
+                    rekog.index_faces(
+                        CollectionId=COLLECTION_ID,
+                        Image={'Bytes': image_bytes},
+                        ExternalImageId=cedula,
+                        MaxFaces=1,
+                        QualityFilter='AUTO'
+                    )
             except Exception as e_rek:
                 print(f"⚠️ Error indexando rostro en AWS: {e_rek}")
 
-        registrar_auditoria("AGREGAR_FOTO_REF", f"Admin actualizó foto de referencia de {cedula}", "Administrador")
+        registrar_auditoria("AGREGAR_FOTO_REF", f"Admin actualizó foto de referencia de {cedula}", admin_user["cedula"])
 
-        return JSONResponse({"status": "ok", "mensaje": "Foto de referencia actualizada correctamente.", "url": url_foto})
+        return JSONResponse({
+            "status": "ok",
+            "mensaje": "Foto de referencia actualizada correctamente.",
+            "url": firmar_url_b2(url_foto)
+        })
 
-    except HTTPException as http_exc:
-        raise http_exc
+    except HTTPException:
+        raise
     except Exception as e:
+        if conn:
+            conn.rollback()
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Error interno al subir la foto de referencia.")
     finally:
-        if conn: conn.close()
-        if temp_dir and os.path.exists(temp_dir): shutil.rmtree(temp_dir)
+        if conn:
+            conn.close()
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 if __name__ == "__main__":
     import uvicorn
